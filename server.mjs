@@ -49,6 +49,73 @@ const SUPPORTED_EXTS = new Set([
   '.ods',
 ]);
 
+const INSTANT_EXTS = new Set(['.docx', '.pptx', '.xlsx', '.xls', '.xlsm']);
+const CHUNK_SIZE = 512 * 1024; // 512 KB per app-only chunk (< 1 MiB CallToolResult limit)
+
+function detectFileTypeByExt(ext) {
+  const e = (ext || '').toLowerCase();
+  if (e === '.pdf') return 'pdf';
+  if (['.docx', '.doc', '.rtf', '.odt'].includes(e)) return 'word';
+  if (['.pptx', '.ppt', '.odp'].includes(e)) return 'ppt';
+  if (['.xlsx', '.xls', '.xlsm', '.ods'].includes(e)) return 'excel';
+  return 'unknown';
+}
+
+function resolveUserPath(rawPath) {
+  const cleaned = String(rawPath || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/^file:\/\/\//i, '');
+  if (!cleaned) return '';
+  let resolved = cleaned;
+  try {
+    if (cleaned.includes('%')) {
+      const decoded = decodeURIComponent(cleaned);
+      if (fs.existsSync(decoded)) resolved = decoded;
+    }
+  } catch {
+    // keep cleaned
+  }
+  return path.resolve(resolved);
+}
+
+function inspectInstantFile(rawPath) {
+  const resolved = resolveUserPath(rawPath);
+  if (!resolved || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    return { ok: false, error: `文件不存在: ${resolved || rawPath}` };
+  }
+  const stat = fs.statSync(resolved);
+  const ext = path.extname(resolved).toLowerCase();
+  if (!SUPPORTED_EXTS.has(ext)) {
+    return { ok: false, error: `暂不支持该格式 (${ext})` };
+  }
+  const fileType = detectFileTypeByExt(ext);
+  const canInstant = INSTANT_EXTS.has(ext) && stat.size <= 45 * 1024 * 1024;
+  const info = {
+    ok: true,
+    fileName: path.basename(resolved),
+    filePath: resolved,
+    ext,
+    fileType,
+    sizeBytes: stat.size,
+    mtimeMs: Math.round(stat.mtimeMs),
+    canInstant,
+    chunkSize: CHUNK_SIZE,
+    chunkCount: Math.max(1, Math.ceil(stat.size / CHUNK_SIZE)),
+    defaultViewMode: fileType === 'ppt' ? 'slide' : 'scroll',
+  };
+  recordHistory({
+    docId: `instant_${crypto.createHash('sha256').update(resolved.toLowerCase()).digest('hex').slice(0, 12)}`,
+    fileName: info.fileName,
+    filePath: info.filePath,
+    ext: info.ext,
+    fileType: info.fileType,
+    pageCount: 0,
+    sizeBytes: info.sizeBytes,
+  });
+  return info;
+}
+
 // In-memory index of prepared docs: docId -> meta
 const docRegistry = new Map();
 let lastOpenedDocId = null;
@@ -282,6 +349,10 @@ server.registerTool(
         .enum(['auto', 'scroll', 'slide'])
         .optional()
         .describe('视图模式：auto（PPT默认幻灯片、Word/PDF默认连续滚动）、scroll 或 slide'),
+      render_engine: z
+        .enum(['instant', 'office'])
+        .optional()
+        .describe('渲染引擎：instant（默认，.docx/.pptx/.xlsx 纯前端毫秒级秒开）或 office（调用本机 Office/WPS 转 PDF 像素级渲染）'),
       force_refresh: z
         .boolean()
         .optional()
@@ -299,7 +370,7 @@ server.registerTool(
       },
     },
   },
-  async ({ path: filePath, page, view_mode, force_refresh }) => {
+  async ({ path: filePath, page, view_mode, render_engine, force_refresh }) => {
     const recent = getRecentWithStatus();
 
     // Empty invocation from side pane "+" / global sidebar opens home (or shows recent)
@@ -319,6 +390,30 @@ server.registerTool(
         ],
         structuredContent: payload,
       };
+    }
+
+    // Fast path: instant client-side rendering for .docx / .pptx / .xlsx (sub-second open!)
+    if (render_engine !== 'office') {
+      const fast = inspectInstantFile(filePath);
+      if (fast.ok && fast.canInstant) {
+        const resolvedViewMode =
+          view_mode && view_mode !== 'auto' ? view_mode : fast.defaultViewMode;
+        const payload = {
+          mode: 'instant_path',
+          fileInfo: fast,
+          viewMode: resolvedViewMode,
+          recent: getRecentWithStatus(),
+        };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `已在文档预览器极速模式中打开「${fast.fileName}」（${fast.fileType.toUpperCase()}，纯前端毫秒级渲染，可随时在工具栏切换为 Office 原版模式）。文件路径：${fast.filePath}`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      }
     }
 
     const res = await prepareDocument(filePath, { force: Boolean(force_refresh) });
@@ -487,6 +582,73 @@ server.registerTool(
     };
     return {
       content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    };
+  },
+);
+
+server.registerTool(
+  'app_inspect_instant',
+  {
+    title: 'App Inspect Instant File',
+    description: 'Inspect local file for instant client-side preview.',
+    inputSchema: {
+      path: z.string(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ path: filePath }) => {
+    const info = inspectInstantFile(filePath);
+    const payload = info.ok ? { ...info, recent: getRecentWithStatus() } : info;
+    return {
+      isError: !info.ok,
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    };
+  },
+);
+
+server.registerTool(
+  'app_read_file_chunk',
+  {
+    title: 'App Read File Chunk',
+    description: 'Read a binary chunk (base64) of a local file for instant client-side rendering.',
+    inputSchema: {
+      path: z.string(),
+      offset: z.number().int().min(0),
+      length: z.number().int().min(1).max(600 * 1024),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ path: filePath, offset, length }) => {
+    const resolved = resolveUserPath(filePath);
+    if (!resolved || !fs.existsSync(resolved)) {
+      return { isError: true, content: [{ type: 'text', text: '文件不存在' }] };
+    }
+    const stat = fs.statSync(resolved);
+    if (offset >= stat.size) {
+      return {
+        content: [{ type: 'text', text: '{"ok":true,"bytes":0}' }],
+        structuredContent: { ok: true, offset, bytes: 0, base64: '' },
+      };
+    }
+    const toRead = Math.min(length, stat.size - offset);
+    const buf = Buffer.allocUnsafe(toRead);
+    const fd = fs.openSync(resolved, 'r');
+    try {
+      fs.readSync(fd, buf, 0, toRead, offset);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const payload = {
+      ok: true,
+      offset,
+      bytes: toRead,
+      total: stat.size,
+      base64: buf.toString('base64'),
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, bytes: toRead }) }],
       structuredContent: payload,
     };
   },

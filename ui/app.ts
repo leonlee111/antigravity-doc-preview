@@ -3,6 +3,18 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import {
+  arrayBufferToBase64,
+  base64ToArrayBuffer,
+  highlightDomMatches,
+  isInstantExt,
+  mountInstantDocx,
+  mountInstantExcel,
+  mountInstantPptx,
+  type ExcelController,
+  type InstantSource,
+  type PptxController,
+} from './instant';
 
 interface PageSize {
   w: number;
@@ -59,7 +71,21 @@ interface InitialImage {
   height: number;
 }
 
-const app = new App({ name: 'doc-preview', version: '1.0.0' }, {});
+interface InstantFileInfo {
+  ok: boolean;
+  fileName: string;
+  filePath: string;
+  ext: string;
+  fileType: 'word' | 'ppt' | 'excel' | 'pdf' | 'unknown';
+  sizeBytes: number;
+  mtimeMs: number;
+  canInstant: boolean;
+  chunkSize: number;
+  chunkCount: number;
+  defaultViewMode: 'scroll' | 'slide';
+}
+
+const app = new App({ name: 'doc-preview', version: '2.0.0' }, {});
 const root = document.getElementById('app')!;
 
 function escapeHtml(str: string): string {
@@ -97,6 +123,20 @@ function typeLabel(t: string): string {
     case 'excel': return 'EXCEL';
     default: return 'DOC';
   }
+}
+
+function getExtFromName(name: string): string {
+  const m = String(name || '').toLowerCase().match(/(\.[a-z0-9]+)$/);
+  return m ? m[1] : '';
+}
+
+function detectTypeFromExt(ext: string): 'pdf' | 'word' | 'ppt' | 'excel' | 'unknown' {
+  const e = ext.toLowerCase();
+  if (e === '.pdf') return 'pdf';
+  if (['.docx', '.doc', '.rtf', '.odt'].includes(e)) return 'word';
+  if (['.pptx', '.ppt', '.odp'].includes(e)) return 'ppt';
+  if (['.xlsx', '.xls', '.xlsm', '.ods'].includes(e)) return 'excel';
+  return 'unknown';
 }
 
 function extractPayload(res: any): any {
@@ -141,18 +181,32 @@ function runQueued<T>(fn: () => Promise<T>): Promise<T> {
 // ==========================================
 // Global UI State
 // ==========================================
-let screenMode: 'loading' | 'converting' | 'home' | 'viewer' | 'error' = 'loading';
+let screenMode: 'loading' | 'converting' | 'home' | 'viewer' | 'instant' | 'error' = 'loading';
 let receivedHostEvent = false;
 let currentDoc: DocMeta | null = null;
+let currentInstant: InstantSource | null = null;
 let recentDocs: RecentItem[] = [];
 let lastErrorMsg = '';
 let lastRequestedPath = '';
 let activeOpaqueFile: { name: string; resourceUri: string } | null = null;
 let pendingOpaqueFile: { name: string; resourceUri: string } | null = null;
 
+// Instant viewer controllers
+let pptxCtrl: PptxController | null = null;
+let excelCtrl: ExcelController | null = null;
+let instantPptMode: 'slide' | 'list' = 'slide';
+let instantPage = 1;
+let instantTotalPages = 1;
+let instantZoom = 1.0;
+let instantSearchVisible = false;
+let instantSearchQuery = '';
+let instantSearchHits = 0;
+let resizeTimer: number | null = null;
+
+// PDF / Office viewer state
 let currentPage = 1;
 let viewMode: 'scroll' | 'slide' = 'scroll';
-let zoom = 1.0; // multiplier on fit-width in scroll mode, or fit-contain in slide mode
+let zoom = 1.0;
 let hdMode = false;
 let sidebarOpen = false;
 let sidebarTab: 'thumbs' | 'toc' | 'search' = 'thumbs';
@@ -163,7 +217,6 @@ let searchTotalMatches = 0;
 let searchHighlightMap = new Map<number, Array<[number, number, number, number]>>();
 let searchBarVisible = false;
 
-// Cache: `${docId}:${page}:${quality}` -> dataUrl
 const pageImgCache = new Map<string, string>();
 const pageImgInFlight = new Map<string, Promise<string | null>>();
 
@@ -186,6 +239,45 @@ function showToast(msg: string, isError = false) {
   toastTimer = window.setTimeout(() => {
     el?.classList.remove('show');
   }, 2400);
+}
+
+function cleanupObservers() {
+  if (scrollObserver) {
+    scrollObserver.disconnect();
+    scrollObserver = null;
+  }
+  if (thumbObserver) {
+    thumbObserver.disconnect();
+    thumbObserver = null;
+  }
+}
+
+function cleanupInstantControllers() {
+  if (pptxCtrl) {
+    try {
+      pptxCtrl.destroy();
+    } catch {
+      // ignore
+    }
+    pptxCtrl = null;
+  }
+  excelCtrl = null;
+}
+
+function renderBusyOverlay(message: string) {
+  let el = document.getElementById('busy-overlay');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'busy-overlay';
+    el.className = 'busy-overlay';
+    document.body.appendChild(el);
+  }
+  el.innerHTML = `<div class="busy-card"><div class="spinner"></div><div class="busy-text">${escapeHtml(message)}</div></div>`;
+  el.classList.add('visible');
+}
+
+function removeBusyOverlay() {
+  document.getElementById('busy-overlay')?.classList.remove('visible');
 }
 
 async function fetchPageImage(
@@ -225,55 +317,154 @@ function getPageQuality(): 'normal' | 'hd' {
   return hdMode || zoom >= 1.55 ? 'hd' : 'normal';
 }
 
-function cleanupObservers() {
-  if (scrollObserver) {
-    scrollObserver.disconnect();
-    scrollObserver = null;
+// ==========================================
+// Fast Chunked Local Binary Fetch (for Instant Path Mode)
+// ==========================================
+async function fetchLocalFileArrayBuffer(info: InstantFileInfo): Promise<ArrayBuffer> {
+  const total = info.sizeBytes;
+  const chunkSize = info.chunkSize || 512 * 1024;
+  const out = new Uint8Array(total);
+  const tasks: Array<Promise<void>> = [];
+
+  for (let offset = 0; offset < total; offset += chunkSize) {
+    const len = Math.min(chunkSize, total - offset);
+    const off = offset;
+    tasks.push(
+      runQueued(async () => {
+        const res = await app.callServerTool({
+          name: 'app_read_file_chunk',
+          arguments: { path: info.filePath, offset: off, length: len },
+        });
+        const sc = extractPayload(res);
+        if (!sc?.ok || typeof sc.base64 !== 'string') {
+          throw new Error('读取文件分片失败');
+        }
+        const chunkBuf = new Uint8Array(base64ToArrayBuffer(sc.base64));
+        out.set(chunkBuf, off);
+      }),
+    );
   }
-  if (thumbObserver) {
-    thumbObserver.disconnect();
-    thumbObserver = null;
-  }
+
+  await Promise.all(tasks);
+  return out.buffer;
 }
 
 // ==========================================
-// Open / Refresh / Upload actions
+// Open Flows (Instant First + Optional Office High-Fidelity)
 // ==========================================
-async function openOpaqueFile(file: { name: string; resourceUri: string }, force = false) {
+async function openInstantFromInfo(info: InstantFileInfo, initialPptView?: 'scroll' | 'slide') {
+  if (isBusyOpening) return;
+  isBusyOpening = true;
+  receivedHostEvent = true;
+  activeOpaqueFile = null;
+  const t0 = performance.now();
+
+  if (screenMode === 'loading' || screenMode === 'converting') {
+    screenMode = 'converting';
+    root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>极速加载文档...</div><div class="sub-path">${escapeHtml(info.fileName)}</div></div>`;
+  } else {
+    renderBusyOverlay(`正在极速加载 ${info.fileName}...`);
+  }
+
+  try {
+    const arrayBuffer = await fetchLocalFileArrayBuffer(info);
+    const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+    const src: InstantSource = {
+      fileName: info.fileName,
+      ext: info.ext,
+      fileType: info.fileType as 'word' | 'ppt' | 'excel',
+      sizeBytes: info.sizeBytes,
+      arrayBuffer,
+      filePath: info.filePath,
+      elapsedMs,
+    };
+    if (initialPptView) {
+      instantPptMode = initialPptView === 'scroll' ? 'list' : 'slide';
+    } else {
+      instantPptMode = 'slide';
+    }
+    await enterInstantViewer(src);
+  } catch (err) {
+    // Seamless fallback to Office engine if instant fails
+    console.warn('Instant load failed, falling back to Office engine:', err);
+    isBusyOpening = false;
+    removeBusyOverlay();
+    await openPathOffice(info.filePath, false);
+    return;
+  } finally {
+    isBusyOpening = false;
+    removeBusyOverlay();
+  }
+}
+
+async function openOpaqueFile(file: { name: string; resourceUri: string }, forceOffice = false) {
   if (!file?.resourceUri) return;
   if (isBusyOpening) return;
   isBusyOpening = true;
   receivedHostEvent = true;
   activeOpaqueFile = file;
   pendingOpaqueFile = null;
+  const t0 = performance.now();
+
+  const ext = getExtFromName(file.name);
+  const fType = detectTypeFromExt(ext);
+  const useInstant = !forceOffice && isInstantExt(ext);
+
   if (screenMode === 'loading' || screenMode === 'converting' || screenMode === 'error') {
     screenMode = 'converting';
-    root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在高保真转换并渲染文档...</div><div class="sub-path">${escapeHtml(file.name)}</div><div class="sub-path" style="opacity:0.75">首次打开 Word / PPT 需调用本机 Office 转换（约 5–15 秒），之后命中缓存秒开</div></div>`;
+    root.innerHTML = useInstant
+      ? `<div class="center-loading"><div class="spinner"></div><div>⚡ 正在极速打开文档...</div><div class="sub-path">${escapeHtml(file.name)}</div></div>`
+      : `<div class="center-loading"><div class="spinner"></div><div>🎨 正在调用本机 Office 高保真转换...</div><div class="sub-path">${escapeHtml(file.name)}</div><div class="sub-path" style="opacity:0.75">首次 Office 转换约需 5–30 秒，转换后会自动缓存</div></div>`;
   } else {
-    renderBusyOverlay(`正在读取并转换 ${file.name}...`);
+    renderBusyOverlay(
+      useInstant
+        ? `⚡ 正在极速打开 ${file.name}...`
+        : `🎨 正在调用本机 Office 高保真转换 ${file.name}...`,
+    );
   }
+
   try {
     const readRes = await app.readServerResource({ uri: file.resourceUri });
     const first = readRes?.contents?.[0] as { blob?: string; text?: string } | undefined;
     let base64Data = first?.blob || '';
     if (!base64Data && typeof first?.text === 'string') {
       const bytes = new TextEncoder().encode(first.text);
-      let bin = '';
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-      }
-      base64Data = btoa(bin);
+      base64Data = arrayBufferToBase64(bytes.buffer);
     }
     if (!base64Data) {
       throw new Error('宿主返回的文件内容为空');
     }
 
+    if (useInstant && (fType === 'word' || fType === 'ppt' || fType === 'excel')) {
+      const arrayBuffer = base64ToArrayBuffer(base64Data);
+      const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+      const src: InstantSource = {
+        fileName: file.name,
+        ext,
+        fileType: fType,
+        sizeBytes: arrayBuffer.byteLength,
+        arrayBuffer,
+        base64Data,
+        opaqueFile: file,
+        elapsedMs,
+      };
+      instantPptMode = 'slide';
+      try {
+        await enterInstantViewer(src);
+        return;
+      } catch (instantErr) {
+        console.warn('Instant render failed, falling back to Office:', instantErr);
+        // Fall through to backend Office conversion
+      }
+    }
+
+    // Backend PDF / Office conversion path
     const res = await app.callServerTool({
       name: 'app_upload_document',
       arguments: {
         filename: file.name,
         base64Data,
-        force,
+        force: forceOffice,
         fromFileViewer: true,
       },
     });
@@ -281,7 +472,7 @@ async function openOpaqueFile(file: { name: string; resourceUri: string }, force
     if (sc?.ok && sc.doc) {
       if (sc.recent) recentDocs = sc.recent;
       enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, sc.initialPageImage || null);
-      if (force) showToast('已重新读取并刷新');
+      if (forceOffice) showToast('已切换到 Office 原版渲染');
     } else {
       throw new Error(sc?.error || '转换预览失败');
     }
@@ -299,8 +490,29 @@ async function openOpaqueFile(file: { name: string; resourceUri: string }, force
   }
 }
 
-async function openPath(filePath: string, force = false) {
-  activeOpaqueFile = null;
+async function openPathSmart(filePath: string, forceOffice = false) {
+  const trimmed = filePath.trim();
+  if (!trimmed) {
+    showToast('请输入本地文件路径', true);
+    return;
+  }
+  const ext = getExtFromName(trimmed.replace(/^["']|["']$/g, ''));
+  if (!forceOffice && isInstantExt(ext)) {
+    const inspectRes = await app.callServerTool({
+      name: 'app_inspect_instant',
+      arguments: { path: trimmed },
+    });
+    const info = extractPayload(inspectRes);
+    if (info?.ok && info.canInstant) {
+      if (info.recent) recentDocs = info.recent;
+      await openInstantFromInfo(info);
+      return;
+    }
+  }
+  await openPathOffice(trimmed, forceOffice);
+}
+
+async function openPathOffice(filePath: string, force = false) {
   const trimmed = filePath.trim();
   if (!trimmed) {
     showToast('请输入本地文件路径', true);
@@ -308,7 +520,8 @@ async function openPath(filePath: string, force = false) {
   }
   if (isBusyOpening) return;
   isBusyOpening = true;
-  renderBusyOverlay(`正在解析并转换文档...\n${trimmed}`);
+  activeOpaqueFile = null;
+  renderBusyOverlay(`🎨 正在调用本机 Office / PyMuPDF 渲染...\n${trimmed}`);
   try {
     const res = await app.callServerTool({
       name: 'app_open_document',
@@ -318,7 +531,6 @@ async function openPath(filePath: string, force = false) {
     if (sc?.ok && sc.doc) {
       if (sc.recent) recentDocs = sc.recent;
       if (force) {
-        // purge cache entries for old docId
         for (const k of Array.from(pageImgCache.keys())) {
           if (k.startsWith(`${sc.doc.docId}:`)) pageImgCache.delete(k);
         }
@@ -328,7 +540,7 @@ async function openPath(filePath: string, force = false) {
     } else {
       const msg = sc?.error || '打开文档失败';
       showToast(msg, true);
-      if (!currentDoc) {
+      if (!currentDoc && !currentInstant) {
         lastErrorMsg = msg;
         lastRequestedPath = trimmed;
         screenMode = 'error';
@@ -345,17 +557,40 @@ async function openPath(filePath: string, force = false) {
 
 async function handleDroppedFile(file: File) {
   if (isBusyOpening) return;
+  const ext = getExtFromName(file.name);
+  const fType = detectTypeFromExt(ext);
+  const t0 = performance.now();
+
+  if (isInstantExt(ext) && (fType === 'word' || fType === 'ppt' || fType === 'excel')) {
+    isBusyOpening = true;
+    renderBusyOverlay(`⚡ 正在极速打开 ${file.name}...`);
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      const src: InstantSource = {
+        fileName: file.name,
+        ext,
+        fileType: fType,
+        sizeBytes: arrayBuffer.byteLength,
+        arrayBuffer,
+        elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
+      };
+      instantPptMode = 'slide';
+      await enterInstantViewer(src);
+      showToast(`⚡ 已秒开 ${file.name}`);
+      return;
+    } catch (err) {
+      console.warn('Instant drop failed, falling back:', err);
+    } finally {
+      isBusyOpening = false;
+      removeBusyOverlay();
+    }
+  }
+
   isBusyOpening = true;
   renderBusyOverlay(`正在导入并转换 ${file.name}...`);
   try {
     const arrayBuf = await file.arrayBuffer();
-    const bytes = new Uint8Array(arrayBuf);
-    let binary = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    const base64Data = btoa(binary);
+    const base64Data = arrayBufferToBase64(arrayBuf);
     const res = await app.callServerTool({
       name: 'app_upload_document',
       arguments: { filename: file.name, base64Data },
@@ -363,7 +598,7 @@ async function handleDroppedFile(file: File) {
     const sc = extractPayload(res);
     if (sc?.ok && sc.doc) {
       if (sc.recent) recentDocs = sc.recent;
-      enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, null);
+      enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, sc.initialPageImage || null);
       showToast(`已导入并预览 ${sc.doc.fileName}`);
     } else {
       showToast(sc?.error || '导入预览失败', true);
@@ -376,20 +611,362 @@ async function handleDroppedFile(file: File) {
   }
 }
 
-function renderBusyOverlay(message: string) {
-  let el = document.getElementById('busy-overlay');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'busy-overlay';
-    el.className = 'busy-overlay';
-    document.body.appendChild(el);
+async function switchInstantToOffice() {
+  if (!currentInstant) return;
+  const src = currentInstant;
+  if (src.filePath) {
+    await openPathOffice(src.filePath, false);
+    return;
   }
-  el.innerHTML = `<div class="busy-card"><div class="spinner"></div><div class="busy-text">${escapeHtml(message)}</div></div>`;
-  el.classList.add('visible');
+  if (isBusyOpening) return;
+  isBusyOpening = true;
+  renderBusyOverlay(`🎨 正在调用本机 Office 高保真转换 ${src.fileName}...\n（首次约需 5–30 秒，之后缓存秒开）`);
+  try {
+    const base64Data = src.base64Data || arrayBufferToBase64(src.arrayBuffer);
+    const res = await app.callServerTool({
+      name: 'app_upload_document',
+      arguments: {
+        filename: src.fileName,
+        base64Data,
+        fromFileViewer: Boolean(src.opaqueFile),
+      },
+    });
+    const sc = extractPayload(res);
+    if (sc?.ok && sc.doc) {
+      if (sc.recent) recentDocs = sc.recent;
+      enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, sc.initialPageImage || null);
+      showToast('已切换为 Office 原版渲染');
+    } else {
+      showToast(sc?.error || 'Office 转换失败', true);
+    }
+  } catch (err) {
+    showToast(`Office 转换失败: ${String(err)}`, true);
+  } finally {
+    isBusyOpening = false;
+    removeBusyOverlay();
+  }
 }
 
-function removeBusyOverlay() {
-  document.getElementById('busy-overlay')?.classList.remove('visible');
+// ==========================================
+// Instant Viewer (Sub-second DOCX / PPTX / XLSX)
+// ==========================================
+async function enterInstantViewer(src: InstantSource) {
+  cleanupObservers();
+  cleanupInstantControllers();
+  currentInstant = src;
+  screenMode = 'instant';
+  instantZoom = 1.0;
+  instantPage = 1;
+  instantTotalPages = 1;
+  instantSearchVisible = false;
+  instantSearchQuery = '';
+  instantSearchHits = 0;
+
+  renderInstantShell();
+
+  const stage = document.getElementById('instant-stage');
+  if (!stage) return;
+
+  const tRender = performance.now();
+  if (src.fileType === 'ppt') {
+    pptxCtrl = await mountInstantPptx(stage, src.arrayBuffer, instantPptMode, (p, total) => {
+      instantPage = p;
+      instantTotalPages = total;
+      updateInstantPaginationUi();
+    });
+    instantTotalPages = pptxCtrl.slideCount;
+    updateInstantPaginationUi();
+  } else if (src.fileType === 'word') {
+    const info = await mountInstantDocx(stage, src.arrayBuffer);
+    instantTotalPages = info.pageCount;
+    applyInstantDocxZoom();
+  } else if (src.fileType === 'excel') {
+    excelCtrl = mountInstantExcel(stage, src.arrayBuffer, (idx, names) => {
+      renderExcelSheetTabs(idx, names);
+    });
+  }
+
+  const totalMs = src.elapsedMs + Math.round(performance.now() - tRender);
+  const msEl = document.getElementById('instant-ms');
+  if (msEl) msEl.textContent = `${totalMs} ms`;
+}
+
+function renderInstantShell() {
+  if (!currentInstant) return;
+  const src = currentInstant;
+  const isPpt = src.fileType === 'ppt';
+  const isExcel = src.fileType === 'excel';
+
+  root.innerHTML = `
+    <div class="viewer-shell">
+      <header class="toolbar">
+        <div class="tb-left">
+          <button class="tb-btn" id="btn-home" title="首页 / 最近文档">☰</button>
+          <span class="type-pill t-${escapeHtml(src.fileType)}">${typeLabel(src.fileType)}</span>
+          <span class="doc-name" title="${escapeHtml(src.filePath || src.fileName)}">${escapeHtml(src.fileName)}</span>
+          <span class="engine-chip instant" title="纯前端本地即时渲染，无需启动 Office">⚡ 极速</span>
+        </div>
+
+        <div class="tb-center">
+          ${
+            isPpt
+              ? `
+            <button class="tb-btn" id="ins-prev" title="上一页 (←)">◀</button>
+            <div class="page-jump">
+              <input type="number" id="ins-page-input" min="1" max="${instantTotalPages}" value="${instantPage}" />
+              <span id="ins-page-total">/ ${instantTotalPages}</span>
+            </div>
+            <button class="tb-btn" id="ins-next" title="下一页 (→)">▶</button>
+            <span class="tb-sep"></span>
+            <div class="seg">
+              <button class="seg-btn ${instantPptMode === 'list' ? 'active' : ''}" id="ins-mode-list">滚动</button>
+              <button class="seg-btn ${instantPptMode === 'slide' ? 'active' : ''}" id="ins-mode-slide">幻灯片</button>
+            </div>
+            <span class="tb-sep"></span>
+          `
+              : ''
+          }
+          <button class="tb-btn" id="ins-zoom-out" title="缩小 (-)">−</button>
+          <span class="zoom-val" id="ins-zoom-val" title="点击重置 100%">${Math.round(instantZoom * 100)}%</span>
+          <button class="tb-btn" id="ins-zoom-in" title="放大 (+)">+</button>
+        </div>
+
+        <div class="tb-right">
+          <button class="tb-btn ${instantSearchVisible ? 'active' : ''}" id="ins-toggle-search" title="页内搜索 (Ctrl+F)">🔍</button>
+          <button class="tb-btn" id="ins-copy-text" title="复制文本">📋</button>
+          <button class="tb-btn office-switch" id="btn-to-office" title="调用本机 Microsoft Office / WPS 生成像素级原版排版">🎨 Office 原版</button>
+          <button class="tb-btn" id="ins-refresh" title="重新读取文件">↻</button>
+          ${
+            src.filePath
+              ? `<button class="tb-btn" id="ins-open-ext" title="用系统默认软件打开">↗</button>
+                 <button class="tb-btn" id="ins-reveal" title="在资源管理器中定位">📁</button>`
+              : ''
+          }
+        </div>
+      </header>
+
+      <div class="search-bar ${instantSearchVisible ? '' : 'hidden'}" id="ins-search-bar">
+        <form id="ins-search-form" class="search-form">
+          <input type="text" id="ins-search-input" value="${escapeHtml(instantSearchQuery)}" placeholder="搜索当前文档关键词，回车高亮..." autocomplete="off" />
+          <button type="submit" class="btn btn-primary">搜索</button>
+          <span class="search-stat" id="ins-search-stat">${instantSearchQuery ? `命中 ${instantSearchHits} 处` : ''}</span>
+          <button type="button" class="btn" id="ins-clear-search">清除</button>
+        </form>
+      </div>
+
+      ${isExcel ? `<div class="sheet-bar" id="xlsx-sheet-bar"></div>` : ''}
+
+      <main class="stage-container instant-container" id="instant-container">
+        ${
+          isPpt && instantPptMode === 'slide'
+            ? `<button class="slide-nav prev" id="ins-slide-prev" title="上一页 (←)">‹</button>
+               <button class="slide-nav next" id="ins-slide-next" title="下一页 (→ / Space)">›</button>`
+            : ''
+        }
+        <div class="instant-stage instant-${src.fileType} ${isPpt ? `ppt-stage-${instantPptMode}` : ''}" id="instant-stage"></div>
+      </main>
+
+      <footer class="statusbar">
+        <span class="status-item" title="${escapeHtml(src.filePath || src.fileName)}">${escapeHtml(src.filePath || src.fileName)}</span>
+        <span class="status-right">
+          <span>${formatBytes(src.sizeBytes)}</span>
+          <span>·</span>
+          <span>引擎: 纯前端极速渲染</span>
+          <span>·</span>
+          <span id="instant-ms">${src.elapsedMs} ms</span>
+        </span>
+      </footer>
+    </div>
+  `;
+
+  bindInstantEvents();
+}
+
+function updateInstantPaginationUi() {
+  const inp = document.getElementById('ins-page-input') as HTMLInputElement | null;
+  if (inp) {
+    inp.max = String(instantTotalPages);
+    if (document.activeElement !== inp) inp.value = String(instantPage);
+  }
+  const tot = document.getElementById('ins-page-total');
+  if (tot) tot.textContent = `/ ${instantTotalPages}`;
+}
+
+function renderExcelSheetTabs(activeIdx: number, names: string[]) {
+  const bar = document.getElementById('xlsx-sheet-bar');
+  if (!bar) return;
+  bar.innerHTML = names
+    .map(
+      (name, i) =>
+        `<button class="sheet-tab ${i === activeIdx ? 'active' : ''}" data-sheet-idx="${i}">${escapeHtml(name)}</button>`,
+    )
+    .join('');
+  bar.querySelectorAll<HTMLElement>('[data-sheet-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.sheetIdx || 0);
+      excelCtrl?.selectSheet(idx);
+    });
+  });
+}
+
+function applyInstantDocxZoom() {
+  const stage = document.getElementById('instant-stage');
+  if (!stage) return;
+  const wrap = stage.querySelector<HTMLElement>('.docx-wrapper');
+  if (wrap) {
+    const firstSection = wrap.querySelector<HTMLElement>('section.docx-instant');
+    const naturalW = firstSection ? firstSection.offsetWidth || 794 : 794;
+    const availW = Math.max(300, stage.clientWidth - 36);
+    const fit = Math.min(1.0, availW / naturalW);
+    const finalScale = Math.max(0.35, Math.min(2.5, fit * instantZoom));
+    wrap.style.transformOrigin = 'top center';
+    wrap.style.transform = finalScale === 1 ? '' : `scale(${finalScale})`;
+  } else {
+    // PPT / Excel zoom
+    const target = stage.firstElementChild as HTMLElement | null;
+    if (target) {
+      target.style.transformOrigin = currentInstant?.fileType === 'ppt' ? 'center center' : 'top left';
+      target.style.transform = instantZoom === 1 ? '' : `scale(${instantZoom})`;
+    }
+  }
+  const zv = document.getElementById('ins-zoom-val');
+  if (zv) zv.textContent = `${Math.round(instantZoom * 100)}%`;
+}
+
+function bindInstantEvents() {
+  if (!currentInstant) return;
+  const src = currentInstant;
+
+  document.getElementById('btn-home')?.addEventListener('click', () => renderHome());
+  document.getElementById('btn-to-office')?.addEventListener('click', () => switchInstantToOffice());
+
+  document.getElementById('ins-prev')?.addEventListener('click', () => pptxCtrl?.prev());
+  document.getElementById('ins-next')?.addEventListener('click', () => pptxCtrl?.next());
+  document.getElementById('ins-slide-prev')?.addEventListener('click', () => pptxCtrl?.prev());
+  document.getElementById('ins-slide-next')?.addEventListener('click', () => pptxCtrl?.next());
+
+  const pInp = document.getElementById('ins-page-input') as HTMLInputElement | null;
+  pInp?.addEventListener('change', () => {
+    const val = parseInt(pInp.value, 10);
+    if (!Number.isNaN(val)) pptxCtrl?.goToPage(val);
+  });
+
+  document.getElementById('ins-mode-list')?.addEventListener('click', async () => {
+    if (!pptxCtrl || instantPptMode === 'list') return;
+    instantPptMode = 'list';
+    document.getElementById('ins-mode-list')?.classList.add('active');
+    document.getElementById('ins-mode-slide')?.classList.remove('active');
+    document.getElementById('ins-slide-prev')?.remove();
+    document.getElementById('ins-slide-next')?.remove();
+    const st = document.getElementById('instant-stage');
+    st?.classList.remove('ppt-stage-slide');
+    st?.classList.add('ppt-stage-list');
+    await pptxCtrl.setMode('list');
+  });
+
+  document.getElementById('ins-mode-slide')?.addEventListener('click', async () => {
+    if (!pptxCtrl || instantPptMode === 'slide') return;
+    instantPptMode = 'slide';
+    await enterInstantViewer(src);
+  });
+
+  const adjZoom = (d: number) => {
+    instantZoom = Math.max(0.5, Math.min(2.2, Math.round((instantZoom + d) * 100) / 100));
+    applyInstantDocxZoom();
+  };
+  document.getElementById('ins-zoom-out')?.addEventListener('click', () => adjZoom(-0.15));
+  document.getElementById('ins-zoom-in')?.addEventListener('click', () => adjZoom(0.15));
+  document.getElementById('ins-zoom-val')?.addEventListener('click', () => {
+    instantZoom = 1.0;
+    applyInstantDocxZoom();
+  });
+
+  document.getElementById('ins-toggle-search')?.addEventListener('click', () => {
+    instantSearchVisible = !instantSearchVisible;
+    document.getElementById('ins-toggle-search')?.classList.toggle('active', instantSearchVisible);
+    const bar = document.getElementById('ins-search-bar');
+    bar?.classList.toggle('hidden', !instantSearchVisible);
+    if (instantSearchVisible) {
+      (document.getElementById('ins-search-input') as HTMLInputElement | null)?.focus();
+    }
+  });
+
+  document.getElementById('ins-search-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const inp = document.getElementById('ins-search-input') as HTMLInputElement | null;
+    instantSearchQuery = (inp?.value || '').trim();
+    const stage = document.getElementById('instant-stage');
+    if (!stage) return;
+    if (src.fileType === 'excel' && excelCtrl) {
+      instantSearchHits = excelCtrl.filterText(instantSearchQuery);
+    } else {
+      instantSearchHits = highlightDomMatches(stage, instantSearchQuery);
+    }
+    const stat = document.getElementById('ins-search-stat');
+    if (stat) stat.textContent = instantSearchQuery ? `命中 ${instantSearchHits} 处` : '';
+  });
+
+  document.getElementById('ins-clear-search')?.addEventListener('click', () => {
+    instantSearchQuery = '';
+    instantSearchHits = 0;
+    const inp = document.getElementById('ins-search-input') as HTMLInputElement | null;
+    if (inp) inp.value = '';
+    const stat = document.getElementById('ins-search-stat');
+    if (stat) stat.textContent = '';
+    const stage = document.getElementById('instant-stage');
+    if (stage) {
+      if (src.fileType === 'excel' && excelCtrl) excelCtrl.filterText('');
+      else highlightDomMatches(stage, '');
+    }
+  });
+
+  document.getElementById('ins-copy-text')?.addEventListener('click', async () => {
+    const stage = document.getElementById('instant-stage');
+    let txt = '';
+    if (src.fileType === 'ppt' && pptxCtrl) txt = pptxCtrl.getSlideText(instantPage);
+    else if (src.fileType === 'excel' && excelCtrl) txt = excelCtrl.getCurrentText();
+    else txt = (stage?.innerText || '').trim();
+    if (!txt) {
+      showToast('当前视图没有可提取文本');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast(`已复制文本 (${txt.length} 字)`);
+    } catch {
+      showToast('剪贴板受限，可直接鼠标框选复制', true);
+    }
+  });
+
+  document.getElementById('ins-refresh')?.addEventListener('click', async () => {
+    if (src.opaqueFile) {
+      await openOpaqueFile(src.opaqueFile, false);
+    } else if (src.filePath) {
+      await openPathSmart(src.filePath, false);
+    }
+  });
+
+  document.getElementById('ins-open-ext')?.addEventListener('click', async () => {
+    if (!src.filePath) return;
+    const res = await app.callServerTool({
+      name: 'app_open_external',
+      arguments: { path: src.filePath, reveal: false },
+    });
+    const sc = extractPayload(res);
+    if (sc?.ok) showToast('已调用系统默认软件打开');
+    else showToast(sc?.error || '打开失败', true);
+  });
+
+  document.getElementById('ins-reveal')?.addEventListener('click', async () => {
+    if (!src.filePath) return;
+    const res = await app.callServerTool({
+      name: 'app_open_external',
+      arguments: { path: src.filePath, reveal: true },
+    });
+    const sc = extractPayload(res);
+    if (sc?.ok) showToast('已在资源管理器中定位文件');
+    else showToast(sc?.error || '定位失败', true);
+  });
 }
 
 // ==========================================
@@ -397,12 +974,14 @@ function removeBusyOverlay() {
 // ==========================================
 function renderHome() {
   cleanupObservers();
+  cleanupInstantControllers();
   screenMode = 'home';
 
+  const hasBack = Boolean(currentInstant || currentDoc);
   const recentHtml =
     recentDocs.length === 0
       ? `<div class="empty-hint">
-          还没有预览记录。你可以在上方输入文件路径、直接把 <code>.docx</code> / <code>.pptx</code> / <code>.pdf</code> / <code>.xlsx</code> 拖进这个窗口，或者直接让我生成文档后自动在这里打开！
+          还没有预览记录。你可以在上方输入文件路径、直接把 <code>.docx</code> / <code>.pptx</code> / <code>.pdf</code> / <code>.xlsx</code> 拖进这个窗口，或者直接点击对话里的任意文档链接秒开！
         </div>`
       : `<div class="recent-list">
           ${recentDocs
@@ -415,7 +994,7 @@ function renderHome() {
                 <div class="recent-sub">${escapeHtml(item.filePath)}</div>
               </div>
               <div class="recent-meta">
-                <span>${item.pageCount || '?'} 页</span>
+                ${item.pageCount ? `<span>${item.pageCount} 页</span>` : ''}
                 <span>${formatBytes(item.sizeBytes)}</span>
                 <span>${formatTime(item.openedAt)}</span>
               </div>
@@ -432,11 +1011,11 @@ function renderHome() {
         <div class="home-title-row">
           <div class="home-logo">📄</div>
           <div>
-            <h1 class="home-title">文档预览器</h1>
-            <div class="home-sub">支持 Word (.docx/.doc) · PPT (.pptx/.ppt) · PDF · Excel (.xlsx/.xls)</div>
+            <h1 class="home-title">文档预览器 <span class="ver-tag">⚡ 极速版</span></h1>
+            <div class="home-sub">Word (.docx) · PPT (.pptx) · Excel (.xlsx) · PDF — 毫秒级秒开，支持一键切换 Office 原版</div>
           </div>
           ${
-            currentDoc
+            hasBack
               ? `<button class="btn btn-primary" id="btn-back-doc" style="margin-left:auto">返回当前文档</button>`
               : ''
           }
@@ -453,8 +1032,8 @@ function renderHome() {
         </form>
 
         <div class="drop-zone" id="home-drop-zone">
-          <div class="drop-zone-icon">⬇️</div>
-          <div class="drop-zone-text">也可以直接把本地 Word / PPT / PDF / Excel 文件拖到这里预览</div>
+          <div class="drop-zone-icon">⚡</div>
+          <div class="drop-zone-text">直接把本地 Word / PPT / PDF / Excel 拖到这里，毫秒级秒开</div>
           <label class="btn" style="margin-top:6px;cursor:pointer">
             选择本地文件
             <input type="file" id="file-picker" accept=".pdf,.doc,.docx,.rtf,.odt,.ppt,.pptx,.odp,.xls,.xlsx,.xlsm,.ods" style="display:none" />
@@ -475,11 +1054,12 @@ function renderHome() {
   const input = document.getElementById('path-input') as HTMLInputElement | null;
   form?.addEventListener('submit', (e) => {
     e.preventDefault();
-    if (input?.value) openPath(input.value);
+    if (input?.value) openPathSmart(input.value);
   });
 
   document.getElementById('btn-back-doc')?.addEventListener('click', () => {
-    if (currentDoc) enterViewer(currentDoc, currentPage, viewMode, null);
+    if (currentInstant) enterInstantViewer(currentInstant);
+    else if (currentDoc) enterViewer(currentDoc, currentPage, viewMode, null);
   });
 
   const picker = document.getElementById('file-picker') as HTMLInputElement | null;
@@ -493,7 +1073,7 @@ function renderHome() {
       const target = e.target as HTMLElement;
       if (target.closest('[data-del-path]')) return;
       const fp = el.getAttribute('data-open-path');
-      if (fp) openPath(fp);
+      if (fp) openPathSmart(fp);
     });
   });
 
@@ -515,6 +1095,7 @@ function renderHome() {
 
 function renderError() {
   cleanupObservers();
+  cleanupInstantControllers();
   screenMode = 'error';
   root.innerHTML = `
     <div class="home-shell">
@@ -531,16 +1112,16 @@ function renderError() {
   `;
   document.getElementById('btn-retry')?.addEventListener('click', () => {
     if (activeOpaqueFile) {
-      openOpaqueFile(activeOpaqueFile, true);
+      openOpaqueFile(activeOpaqueFile, false);
     } else if (lastRequestedPath) {
-      openPath(lastRequestedPath, true);
+      openPathSmart(lastRequestedPath, false);
     }
   });
   document.getElementById('btn-go-home')?.addEventListener('click', () => renderHome());
 }
 
 // ==========================================
-// Viewer Mode
+// PDF / Office High-Fidelity Viewer Mode
 // ==========================================
 function enterViewer(
   doc: DocMeta,
@@ -548,6 +1129,7 @@ function enterViewer(
   mode: 'scroll' | 'slide',
   initialImage: InitialImage | null,
 ) {
+  cleanupInstantControllers();
   const isNewDoc = !currentDoc || currentDoc.docId !== doc.docId;
   currentDoc = doc;
   screenMode = 'viewer';
@@ -560,7 +1142,6 @@ function enterViewer(
     searchTotalMatches = 0;
     searchHighlightMap.clear();
     searchBarVisible = false;
-    // Open sidebar automatically only if viewport is wide enough
     sidebarOpen = window.innerWidth >= 780 && (doc.pageCount > 1 || doc.toc.length > 0);
     sidebarTab = doc.toc.length > 0 ? 'toc' : 'thumbs';
   }
@@ -587,6 +1168,7 @@ function renderViewerShell() {
   cleanupObservers();
   if (!currentDoc) return;
   const doc = currentDoc;
+  const canBackInstant = Boolean(currentInstant && currentInstant.fileName === doc.fileName);
 
   const sideContent = renderSidebarInner();
   const stageHtml =
@@ -628,6 +1210,7 @@ function renderViewerShell() {
           <button class="tb-btn ${sidebarOpen ? 'active' : ''}" id="btn-sidebar" title="切换缩略图 / 目录栏">◧</button>
           <span class="type-pill t-${escapeHtml(doc.fileType)}">${typeLabel(doc.fileType)}</span>
           <span class="doc-name" title="${escapeHtml(doc.filePath)}">${escapeHtml(doc.fileName)}</span>
+          ${doc.fileType !== 'pdf' ? `<span class="engine-chip office">🎨 Office 原版</span>` : ''}
         </div>
 
         <div class="tb-center">
@@ -654,6 +1237,7 @@ function renderViewerShell() {
         </div>
 
         <div class="tb-right">
+          ${canBackInstant ? `<button class="tb-btn instant-switch" id="btn-to-instant" title="切回纯前端极速模式">⚡ 极速</button>` : ''}
           <button class="tb-btn ${searchBarVisible ? 'active' : ''}" id="btn-toggle-search" title="全文搜索 (Ctrl+F)">🔍</button>
           <button class="tb-btn" id="btn-copy-text" title="复制当前页文字">📋</button>
           <button class="tb-btn" id="btn-refresh" title="重新转换并刷新文件">↻</button>
@@ -770,7 +1354,6 @@ function renderSidebarInner(): string {
     `;
   }
 
-  // Thumbs tab
   return `
     <div class="thumb-list" id="thumb-list">
       ${Array.from({ length: doc.pageCount }, (_, i) => {
@@ -848,7 +1431,6 @@ async function loadSlidePage(page: number) {
     }
   }
 
-  // Prefetch next & previous slide silently for snappy presentation feel
   if (clamped + 1 <= currentDoc.pageCount) {
     fetchPageImage(currentDoc.docId, clamped + 1, quality);
   }
@@ -897,7 +1479,6 @@ function setupScrollLazyLoading() {
     scrollObserver!.observe(frame);
   });
 
-  // Track visible page on scroll
   let scrollRaf = 0;
   stage.addEventListener('scroll', () => {
     if (scrollRaf) return;
@@ -1038,6 +1619,9 @@ function bindViewerEvents() {
   const doc = currentDoc;
 
   document.getElementById('btn-home')?.addEventListener('click', () => renderHome());
+  document.getElementById('btn-to-instant')?.addEventListener('click', () => {
+    if (currentInstant) enterInstantViewer(currentInstant);
+  });
 
   document.getElementById('btn-sidebar')?.addEventListener('click', () => {
     sidebarOpen = !sidebarOpen;
@@ -1153,7 +1737,7 @@ function bindViewerEvents() {
     if (activeOpaqueFile) {
       openOpaqueFile(activeOpaqueFile, true);
     } else {
-      openPath(doc.filePath, true);
+      openPathOffice(doc.filePath, true);
     }
   });
 
@@ -1199,12 +1783,43 @@ function bindViewerEvents() {
 }
 
 // ==========================================
-// Global Keyboard & Drag-and-Drop
+// Global Keyboard, Resize & Drag-and-Drop
 // ==========================================
 window.addEventListener('keydown', (e) => {
-  if (screenMode !== 'viewer' || !currentDoc) return;
   const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
   const inInput = tag === 'input' || tag === 'textarea';
+
+  if (screenMode === 'instant' && currentInstant) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      if (!instantSearchVisible) document.getElementById('ins-toggle-search')?.click();
+      else (document.getElementById('ins-search-input') as HTMLInputElement | null)?.focus();
+      return;
+    }
+    if (inInput) return;
+    if (currentInstant.fileType === 'ppt' && pptxCtrl) {
+      if (e.key === 'ArrowRight' || e.key === 'PageDown' || (instantPptMode === 'slide' && e.key === ' ')) {
+        e.preventDefault();
+        pptxCtrl.next();
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        pptxCtrl.prev();
+      }
+    }
+    if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      document.getElementById('ins-zoom-in')?.click();
+    } else if (e.key === '-') {
+      e.preventDefault();
+      document.getElementById('ins-zoom-out')?.click();
+    } else if (e.key === '0') {
+      e.preventDefault();
+      document.getElementById('ins-zoom-val')?.click();
+    }
+    return;
+  }
+
+  if (screenMode !== 'viewer' || !currentDoc) return;
 
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
     e.preventDefault();
@@ -1239,7 +1854,18 @@ window.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('resize', () => {
-  if (screenMode === 'viewer') applyZoomStyles();
+  if (screenMode === 'viewer') {
+    applyZoomStyles();
+  } else if (screenMode === 'instant') {
+    if (resizeTimer) window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      if (currentInstant?.fileType === 'ppt' && pptxCtrl) {
+        pptxCtrl.resize();
+      } else {
+        applyInstantDocxZoom();
+      }
+    }, 180);
+  }
 });
 
 let dragCounter = 0;
@@ -1249,7 +1875,7 @@ function setDropHint(visible: boolean) {
     el = document.createElement('div');
     el.id = 'global-drop-hint';
     el.className = 'global-drop-hint';
-    el.textContent = '松手即可预览 Word / PPT / PDF / Excel 文档';
+    el.textContent = '松手即可极速预览 Word / PPT / PDF / Excel 文档';
     document.body.appendChild(el);
   }
   el.classList.toggle('visible', visible);
@@ -1288,13 +1914,13 @@ app.ontoolinput = (params) => {
     };
     if (screenMode === 'loading') {
       screenMode = 'converting';
-      root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在高保真转换并渲染文档...</div><div class="sub-path">${escapeHtml(pendingOpaqueFile.name)}</div><div class="sub-path" style="opacity:0.75">首次打开 Word / PPT 需调用本机 Office 转换（约 5–15 秒），之后命中缓存秒开</div></div>`;
+      root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>⚡ 正在极速打开文档...</div><div class="sub-path">${escapeHtml(pendingOpaqueFile.name)}</div></div>`;
     }
     return;
   }
   if (args?.path && screenMode === 'loading') {
     screenMode = 'converting';
-    root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在准备预览文档...</div><div class="sub-path">${escapeHtml(String(args.path))}</div></div>`;
+    root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>⚡ 正在加载文档...</div><div class="sub-path">${escapeHtml(String(args.path))}</div></div>`;
   }
 };
 
@@ -1317,6 +1943,11 @@ app.ontoolresult = async (result) => {
     return;
   }
 
+  if (sc.mode === 'instant_path' && sc.fileInfo) {
+    await openInstantFromInfo(sc.fileInfo, sc.viewMode);
+    return;
+  }
+
   if (sc.mode === 'viewer' && sc.doc) {
     activeOpaqueFile = null;
     enterViewer(sc.doc, sc.initialPage || 1, sc.viewMode || sc.doc.defaultViewMode, sc.initialPageImage || null);
@@ -1334,7 +1965,7 @@ app.ontoolresult = async (result) => {
     if (sc.lastDoc && !currentDoc) {
       currentDoc = sc.lastDoc;
     }
-    if (!isBusyOpening && !activeOpaqueFile) {
+    if (!isBusyOpening && !activeOpaqueFile && !currentInstant) {
       renderHome();
     }
   }
@@ -1351,7 +1982,6 @@ async function init() {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-  // Fallback only if host truly never sent toolinput/toolresult (e.g. reopened manual pane)
   window.setTimeout(async () => {
     if (receivedHostEvent || isBusyOpening || activeOpaqueFile || screenMode !== 'loading') return;
     if (pendingOpaqueFile?.resourceUri) {

@@ -31,9 +31,9 @@
 
 | 能力模块 | 亮点说明 |
 | :--- | :--- |
-| **原生文件链接接管 (`type: file`)** | 接管 Antigravity 内置文件查看器！无论是**历史旧对话、新对话还是文件树**，直接点击任意 `.docx` / `.pptx` / `.pdf` / `.xlsx` 链接即自动用本预览器高保真打开，彻底告别 `Preview is not available for this file type` |
-| **高保真多格式渲染** | 支持 `.pdf`、`.docx` / `.doc` / `.rtf` / `.odt`、`.pptx` / `.ppt` / `.odp`、`.xlsx` / `.xls` / `.xlsm` / `.ods` |
-| **三级引擎自动回退** | Windows 优先调用 **Microsoft Office COM** → 自动回退 **WPS Office COM** → 自动回退 **LibreOffice (`soffice`)**，**100% 还原中文字体、公式、图表与复杂版式**；macOS / Linux 自动使用 LibreOffice |
+| **⚡ v2.0 纯前端极速秒开（默认）** | `.pptx` (`pptx-preview`)、`.docx` (`docx-preview`)、`.xlsx` (`SheetJS`) 均在浏览器内**毫秒级（< 0.2 秒）直接渲染**，无需冷启动 Office，零等待、文字可直接选中复制，连未装 Office 的电脑也能开箱即用 |
+| **🎨 一键切换 Office 原版高保真** | 工具栏随时点击 **`🎨 Office 原版`**，调用本机 Microsoft Office COM → WPS COM → LibreOffice 转 PDF，**100% 像素级还原复杂公式、SmartArt 与精确版式**，并按文件哈希缓存 |
+| **原生文件链接接管 (`type: file`)** | 接管 Antigravity 内置文件查看器！无论是**历史旧对话、新对话还是文件树**，直接点击任意 `.docx` / `.pptx` / `.pdf` / `.xlsx` 链接即秒开预览，彻底告别 `Preview is not available for this file type` |
 | **智能哈希缓存** | 按 `路径 + 大小 + mtime` 缓存转换结果与页面 WebP，原文件未修改时**毫秒级秒开** |
 | **双阅读视图模式** | **连续滚动模式**（Word / PDF 默认，IntersectionObserver 懒加载）+ **单页幻灯片模式**（PPT 默认，自适应居中 + 上下页预加载） |
 | **缩略图与目录大纲** | 自动提取 Word 标题书签、PPT 每页标题与 PDF 原生 TOC，一键跳转任意章节 |
@@ -155,8 +155,8 @@ npm run build:ui
 ## 常见问题 (FAQ)
 
 <details>
-<summary><b>Q1: 为什么第一次打开 Word / PPT 需要几秒钟？</b></summary>
-首次打开 Office 文件时，后台需要冷启动一次 Microsoft Office / WPS / LibreOffice 将文档导出为高保真 PDF（通常 3–10 秒）。转换结果会按文件哈希缓存，后续再打开同一文件（未修改）只需几十毫秒；PDF 文件原生直开，始终毫秒级响应。
+<summary><b>Q1: 极速模式和 Office 原版模式有什么区别？</b></summary>
+<b>⚡ 极速模式（默认）</b>纯前端解析 <code>.docx</code> / <code>.pptx</code> / <code>.xlsx</code>，不启动本地 Office 进程，打开耗时通常仅 <b>50–200 ms</b>，非常适合日常快速阅读与审稿；<b>🎨 Office 原版模式</b>会在你点击切换时调用本机 Microsoft Office / WPS / LibreOffice 导出高保真 PDF，用于核对复杂 SmartArt、生僻字体或像素级排版（首次转换约 5–30 秒，转换后自动按文件哈希缓存，二次秒开）。PDF 始终由 PyMuPDF 毫秒级原生渲染。
 </details>
 
 <details>

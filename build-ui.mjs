@@ -776,6 +776,177 @@ html, body {
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .toast.err { background: #dc2626; }
+
+/* v2.0 Instant Renderer Styles */
+.hidden { display: none !important; }
+.ver-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+  vertical-align: middle;
+}
+.engine-chip {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.engine-chip.instant {
+  background: rgba(16, 185, 129, 0.15);
+  color: #059669;
+}
+.engine-chip.office {
+  background: rgba(99, 102, 241, 0.16);
+  color: #4f46e5;
+}
+.tb-btn.office-switch {
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.08);
+  color: #4f46e5;
+  font-weight: 500;
+  padding: 0 8px;
+}
+.tb-btn.office-switch:hover {
+  background: rgba(99, 102, 241, 0.18);
+}
+.tb-btn.instant-switch {
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  background: rgba(16, 185, 129, 0.1);
+  color: #059669;
+  font-weight: 500;
+  padding: 0 8px;
+}
+
+.instant-container {
+  display: flex;
+  flex-direction: column;
+}
+.instant-stage {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  position: relative;
+}
+.instant-stage.instant-ppt {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 44px;
+}
+.instant-stage.instant-ppt.ppt-stage-list {
+  align-items: flex-start;
+  padding: 14px 16px 32px;
+}
+.pptx-mount.pptx-mode-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 0 28px;
+}
+.pptx-mount.pptx-mode-slide {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.pptx-mount .pptx-preview-wrapper {
+  background: transparent !important;
+  overflow: visible !important;
+}
+.pptx-mount .pptx-preview-slide-wrapper {
+  background: #ffffff;
+  border-radius: 6px;
+  box-shadow: 0 3px 16px rgba(0, 0, 0, 0.16);
+  margin: 0 auto 14px;
+}
+.pptx-mount.pptx-mode-slide .pptx-preview-slide-wrapper {
+  margin-bottom: 0;
+}
+
+/* Instant DOCX */
+.instant-stage.instant-word {
+  padding: 14px 12px 36px;
+}
+.docx-mount .docx-wrapper {
+  background: transparent !important;
+  padding: 0 !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+.docx-mount section.docx-instant {
+  background: #ffffff !important;
+  color: #111111 !important;
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.14) !important;
+  border-radius: 4px;
+  margin: 0 !important;
+}
+
+/* Instant Excel */
+.sheet-bar {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 4px;
+  padding: 5px 10px 0;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--color-border-primary, rgba(128,128,128,0.2));
+  background: var(--color-background-secondary, rgba(128,128,128,0.05));
+}
+.sheet-tab {
+  flex: 0 0 auto;
+  border: 1px solid var(--color-border-primary, rgba(128,128,128,0.22));
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--color-text-secondary, #666);
+  padding: 5px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.sheet-tab.active {
+  background: var(--color-background-primary, #fff);
+  color: #16a34a;
+  font-weight: 600;
+}
+.instant-stage.instant-excel {
+  background: var(--color-background-primary, #fff);
+  padding: 12px;
+}
+.xlsx-sheet-wrap table {
+  border-collapse: collapse;
+  font-size: 12.5px;
+  background: #ffffff;
+  color: #111827;
+  min-width: 100%;
+}
+.xlsx-sheet-wrap td, .xlsx-sheet-wrap th {
+  border: 1px solid #d1d5db;
+  padding: 5px 9px;
+  white-space: pre-wrap;
+  vertical-align: middle;
+}
+.xlsx-sheet-wrap tr:first-child td {
+  background: #f3f4f6;
+  font-weight: 600;
+}
+.xlsx-sheet-wrap td.xlsx-hit, .xlsx-sheet-wrap th.xlsx-hit {
+  background: #fef08a !important;
+  outline: 2px solid #eab308;
+}
+
+mark.dom-hl {
+  background: #fde047;
+  color: #111;
+  padding: 0 1px;
+  border-radius: 2px;
+}
 `;
 
 const result = await esbuild.build({

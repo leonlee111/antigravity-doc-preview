@@ -1,0 +1,18 @@
+{
+  "name": "doc-preview",
+  "displayName": "文档预览器 (Word / PPT / PDF)",
+  "version": "1.0.0",
+  "author": {
+    "name": "leonlee111",
+    "url": "https://github.com/leonlee111"
+  },
+  "homepage": "https://github.com/leonlee111/antigravity-doc-preview",
+  "repository": "https://github.com/leonlee111/antigravity-doc-preview",
+  "description": "本地高保真文档预览插件：支持在反重力右侧边栏与全局面板直接预览 Word (.docx/.doc)、PPT (.pptx/.ppt)、PDF 与 Excel (.xlsx/.xls)，支持幻灯片翻页、连续滚动、缩略图、目录大纲、全文搜索高亮与一键本机打开。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "预览当前项目里的 PDF 或 Word 文档",
+    "生成一份测试 PPT 并直接在右侧边栏打开预览",
+    "打开文档预览器查看最近浏览过的文件"
+  ]
+}

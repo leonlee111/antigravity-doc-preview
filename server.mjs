@@ -1,0 +1,662 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const APP_URI = 'ui://doc-preview/app.html';
+const APP_MIME = 'text/html;profile=mcp-app';
+const ENGINE_PY = path.join(__dirname, 'scripts', 'doc_engine.py');
+const HTML_PATH = process.env.DOC_PREVIEW_APP_HTML || path.join(__dirname, 'ui', 'dist-app.html');
+const PYTHON_CMD =
+  process.env.DOC_PREVIEW_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+
+function parseDataDir() {
+  const idx = process.argv.indexOf('--data-dir');
+  if (idx >= 0 && process.argv[idx + 1] && !process.argv[idx + 1].includes('${PLUGIN_DATA}')) {
+    return path.resolve(process.argv[idx + 1]);
+  }
+  return path.resolve(
+    process.env.DOC_PREVIEW_DATA_DIR ||
+      path.join(process.env.USERPROFILE || process.env.HOME || __dirname, '.gemini', 'doc-preview-data'),
+  );
+}
+
+const DATA_DIR = parseDataDir();
+const CACHE_ROOT = path.join(DATA_DIR, 'cache');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const HISTORY_PATH = path.join(DATA_DIR, 'history.json');
+
+const SUPPORTED_EXTS = new Set([
+  '.pdf',
+  '.docx',
+  '.doc',
+  '.rtf',
+  '.odt',
+  '.pptx',
+  '.ppt',
+  '.odp',
+  '.xlsx',
+  '.xls',
+  '.xlsm',
+  '.ods',
+]);
+
+// In-memory index of prepared docs: docId -> meta
+const docRegistry = new Map();
+let lastOpenedDocId = null;
+
+function ensureDirs() {
+  fs.mkdirSync(CACHE_ROOT, { recursive: true });
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+
+function loadHistory() {
+  try {
+    if (fs.existsSync(HISTORY_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(HISTORY_PATH, 'utf8'));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore corrupted history
+  }
+  return [];
+}
+
+function saveHistory(items) {
+  ensureDirs();
+  const tmp = `${HISTORY_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(items.slice(0, 40), null, 2), 'utf8');
+  fs.renameSync(tmp, HISTORY_PATH);
+}
+
+function recordHistory(meta) {
+  const history = loadHistory().filter(
+    (item) => item.filePath?.toLowerCase() !== meta.filePath.toLowerCase(),
+  );
+  history.unshift({
+    docId: meta.docId,
+    fileName: meta.fileName,
+    filePath: meta.filePath,
+    ext: meta.ext,
+    fileType: meta.fileType,
+    pageCount: meta.pageCount,
+    sizeBytes: meta.sizeBytes,
+    openedAt: new Date().toISOString(),
+  });
+  saveHistory(history);
+}
+
+function loadCachedDocMeta(docId) {
+  if (docRegistry.has(docId)) return docRegistry.get(docId);
+  const metaPath = path.join(CACHE_ROOT, docId, 'meta.json');
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (meta && meta.ok && meta.pdfPath) {
+        docRegistry.set(docId, meta);
+        return meta;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+async function runEngine(args, timeoutMs = 120000) {
+  ensureDirs();
+  const { stdout, stderr } = await execFileAsync(PYTHON_CMD, [ENGINE_PY, ...args], {
+    timeout: timeoutMs,
+    maxBuffer: 25 * 1024 * 1024,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+    },
+  });
+  const text = (stdout || '').trim();
+  const lastLine = text.split(/\r?\n/).filter(Boolean).pop() || '';
+  try {
+    return JSON.parse(lastLine);
+  } catch {
+    return {
+      ok: false,
+      error: `引擎返回异常: ${text.slice(0, 300)} ${stderr ? `| stderr: ${stderr.slice(0, 300)}` : ''}`,
+    };
+  }
+}
+
+async function prepareDocument(rawPath, { force = false } = {}) {
+  const cleaned = String(rawPath || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/^file:\/\/\//i, '');
+  if (!cleaned) {
+    return { ok: false, error: '请提供本地文件路径' };
+  }
+  let resolved = cleaned;
+  try {
+    if (cleaned.includes('%')) {
+      const decoded = decodeURIComponent(cleaned);
+      if (fs.existsSync(decoded)) resolved = decoded;
+    }
+  } catch {
+    // keep cleaned
+  }
+  resolved = path.resolve(resolved);
+  const res = await runEngine(['prepare', resolved, CACHE_ROOT, force ? '1' : '0'], 150000);
+  if (res && res.ok) {
+    docRegistry.set(res.docId, res);
+    lastOpenedDocId = res.docId;
+    recordHistory(res);
+  }
+  return res;
+}
+
+function compactDocMeta(meta) {
+  return {
+    docId: meta.docId,
+    fileName: meta.fileName,
+    filePath: meta.filePath,
+    ext: meta.ext,
+    fileType: meta.fileType,
+    defaultViewMode: meta.defaultViewMode,
+    pageCount: meta.pageCount,
+    pageSizes: meta.pageSizes,
+    toc: meta.toc || [],
+    engine: meta.engine,
+    cached: Boolean(meta.cached),
+    convertedMs: meta.convertedMs,
+    sizeBytes: meta.sizeBytes,
+    mtimeMs: meta.mtimeMs,
+  };
+}
+
+function getRecentWithStatus() {
+  return loadHistory().map((item) => ({
+    ...item,
+    exists: Boolean(item.filePath && fs.existsSync(item.filePath)),
+  }));
+}
+
+function openExternalPath(filePath, revealInFolder = false) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ok: false, error: '文件不存在' };
+  }
+  try {
+    if (process.platform === 'win32') {
+      if (revealInFolder) {
+        const child = spawn('explorer.exe', ['/select,', path.resolve(filePath)], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+      } else {
+        const child = spawn('cmd.exe', ['/c', 'start', '', path.resolve(filePath)], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        child.unref();
+      }
+      return { ok: true };
+    }
+    const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+    const child = spawn(opener, [revealInFolder ? path.dirname(filePath) : filePath], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+// ==========================================
+// MCP Server setup
+// ==========================================
+const server = new McpServer(
+  { name: 'doc-preview', version: '1.0.0' },
+  { capabilities: { tools: {}, resources: {} } },
+);
+
+// 1. UI Resource
+server.registerResource(
+  'doc-preview-app',
+  APP_URI,
+  {
+    description: 'High-fidelity local document previewer for Word, PowerPoint, PDF, and Excel',
+    mimeType: APP_MIME,
+    _meta: {
+      ui: {
+        prefersBorder: false,
+      },
+    },
+  },
+  async () => {
+    const html = fs.readFileSync(HTML_PATH, 'utf8');
+    return {
+      contents: [
+        {
+          uri: APP_URI,
+          mimeType: APP_MIME,
+          text: html,
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    };
+  },
+);
+
+// 2. Main Preview Tool (model-callable + aux_pane & global entrypoints)
+server.registerTool(
+  'preview_document',
+  {
+    title: '文档预览',
+    description:
+      '在反重力右侧边栏高保真预览本地 Word (.docx/.doc)、PPT (.pptx/.ppt)、PDF 或 Excel (.xlsx/.xls) 文档。传入绝对路径即可自动转换并在右侧边栏打开；不传路径则打开预览器首页与最近文档列表。',
+    inputSchema: {
+      path: z
+        .string()
+        .optional()
+        .describe('要预览的本地文档绝对路径（支持 .pdf, .docx, .doc, .pptx, .ppt, .xlsx, .xls）。留空打开首页。'),
+      page: z.number().int().min(1).optional().describe('可选，默认定位到第几页（从 1 开始）'),
+      view_mode: z
+        .enum(['auto', 'scroll', 'slide'])
+        .optional()
+        .describe('视图模式：auto（PPT默认幻灯片、Word/PDF默认连续滚动）、scroll 或 slide'),
+      force_refresh: z
+        .boolean()
+        .optional()
+        .describe('文件刚修改完如需强制重新转换并清缓存，设为 true'),
+    },
+    _meta: {
+      ui: {
+        resourceUri: APP_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: '文档预览' },
+          { type: 'global', title: '文档预览' },
+        ],
+      },
+    },
+  },
+  async ({ path: filePath, page, view_mode, force_refresh }) => {
+    const recent = getRecentWithStatus();
+
+    // Empty invocation from side pane "+" / global sidebar opens home (or shows recent)
+    if (!filePath || !filePath.trim()) {
+      const lastMeta = lastOpenedDocId ? loadCachedDocMeta(lastOpenedDocId) : null;
+      const payload = {
+        mode: 'home',
+        recent,
+        lastDoc: lastMeta ? compactDocMeta(lastMeta) : null,
+      };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `已打开文档预览器首页（最近记录 ${recent.length} 个文件）。支持直接拖拽或输入 Word / PPT / PDF / Excel 本地路径预览。`,
+          },
+        ],
+        structuredContent: payload,
+      };
+    }
+
+    const res = await prepareDocument(filePath, { force: Boolean(force_refresh) });
+    if (!res.ok) {
+      const errPayload = {
+        mode: 'error',
+        error: res.error || '无法打开该文档',
+        requestedPath: filePath,
+        recent,
+      };
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `预览失败：${errPayload.error}` }],
+        structuredContent: errPayload,
+      };
+    }
+
+    const compact = compactDocMeta(res);
+    const initialPage = page ? Math.max(1, Math.min(compact.pageCount, page)) : 1;
+    const resolvedViewMode =
+      view_mode && view_mode !== 'auto' ? view_mode : compact.defaultViewMode;
+
+    // Pre-render page 1 (or initialPage) at normal quality if small enough for instant first paint
+    let initialPageImage = null;
+    if (compact.pageCount > 0) {
+      const cacheDir = path.join(CACHE_ROOT, compact.docId);
+      const rendered = await runEngine(
+        ['render', res.pdfPath, String(initialPage), 'normal', cacheDir],
+        60000,
+      );
+      if (rendered?.ok && rendered.dataUrl && rendered.bytes <= 420 * 1024) {
+        initialPageImage = {
+          page: initialPage,
+          quality: 'normal',
+          dataUrl: rendered.dataUrl,
+          width: rendered.width,
+          height: rendered.height,
+        };
+      }
+    }
+
+    const payload = {
+      mode: 'viewer',
+      doc: compact,
+      initialPage,
+      viewMode: resolvedViewMode,
+      initialPageImage,
+      recent: getRecentWithStatus(),
+    };
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `已在文档预览器中打开「${compact.fileName}」（${compact.fileType.toUpperCase()}，共 ${compact.pageCount} 页，引擎：${compact.engine}，耗时 ${compact.convertedMs} ms）。文件路径：${compact.filePath}`,
+        },
+      ],
+      structuredContent: payload,
+    };
+  },
+);
+
+// 3. List Recent Documents (model-callable, no UI)
+server.registerTool(
+  'list_recent_documents',
+  {
+    title: '列出最近预览文档',
+    description: '列出最近在文档预览器中打开过的本地 Word / PPT / PDF / Excel 文档列表。',
+    inputSchema: {},
+  },
+  async () => {
+    const recent = getRecentWithStatus();
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({ total: recent.length, recent }, null, 2),
+        },
+      ],
+    };
+  },
+);
+
+// ==========================================
+// App-only Tools (hidden from model)
+// ==========================================
+const APP_ONLY = { ui: { visibility: ['app'] } };
+
+server.registerTool(
+  'app_get_state',
+  {
+    title: 'App Get State',
+    description: 'Fetch recent documents and last opened doc for fallback initialization.',
+    inputSchema: {},
+    _meta: APP_ONLY,
+  },
+  async () => {
+    const recent = getRecentWithStatus();
+    const lastMeta = lastOpenedDocId ? loadCachedDocMeta(lastOpenedDocId) : null;
+    const payload = {
+      mode: 'home',
+      recent,
+      lastDoc: lastMeta ? compactDocMeta(lastMeta) : null,
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    };
+  },
+);
+
+server.registerTool(
+  'app_open_document',
+  {
+    title: 'App Open Document',
+    description: 'Prepare and open a local document from path in the viewer.',
+    inputSchema: {
+      path: z.string(),
+      force: z.boolean().optional(),
+      viewMode: z.enum(['auto', 'scroll', 'slide']).optional(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ path: filePath, force, viewMode }) => {
+    const res = await prepareDocument(filePath, { force: Boolean(force) });
+    if (!res.ok) {
+      const payload = { ok: false, error: res.error || '打开文档失败' };
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+        structuredContent: payload,
+      };
+    }
+    const compact = compactDocMeta(res);
+    const payload = {
+      ok: true,
+      mode: 'viewer',
+      doc: compact,
+      viewMode: viewMode && viewMode !== 'auto' ? viewMode : compact.defaultViewMode,
+      recent: getRecentWithStatus(),
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    };
+  },
+);
+
+server.registerTool(
+  'app_render_page',
+  {
+    title: 'App Render Page',
+    description: 'Render a single page of an opened document at thumb, normal, or hd quality.',
+    inputSchema: {
+      docId: z.string(),
+      page: z.number().int().min(1),
+      quality: z.enum(['thumb', 'normal', 'hd']).optional(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ docId, page, quality }) => {
+    const meta = loadCachedDocMeta(docId);
+    if (!meta) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '文档会话已过期，请点击刷新重新打开' }],
+      };
+    }
+    const cacheDir = path.join(CACHE_ROOT, docId);
+    const res = await runEngine(
+      ['render', meta.pdfPath, String(page), quality || 'normal', cacheDir],
+      60000,
+    );
+    if (!res?.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: res?.error || '渲染页面失败' }],
+      };
+    }
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, page: res.page }) }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  'app_search_document',
+  {
+    title: 'App Search Document',
+    description: 'Search text across all pages of the current document and return normalized highlight rects.',
+    inputSchema: {
+      docId: z.string(),
+      query: z.string(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ docId, query }) => {
+    const meta = loadCachedDocMeta(docId);
+    if (!meta) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '文档未加载' }],
+      };
+    }
+    const res = await runEngine(['search', meta.pdfPath, query], 45000);
+    return {
+      content: [{ type: 'text', text: JSON.stringify(res) }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  'app_get_page_text',
+  {
+    title: 'App Get Page Text',
+    description: 'Extract plain text from a single page for easy copying.',
+    inputSchema: {
+      docId: z.string(),
+      page: z.number().int().min(1),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ docId, page }) => {
+    const meta = loadCachedDocMeta(docId);
+    if (!meta) {
+      return { isError: true, content: [{ type: 'text', text: '文档未加载' }] };
+    }
+    const res = await runEngine(['text', meta.pdfPath, String(page)], 30000);
+    return {
+      content: [{ type: 'text', text: JSON.stringify(res) }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  'app_upload_document',
+  {
+    title: 'App Upload Document',
+    description: 'Save a dropped local file to plugin data and open it for preview.',
+    inputSchema: {
+      filename: z.string(),
+      base64Data: z.string(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ filename, base64Data }) => {
+    ensureDirs();
+    const safeBase = path.basename(filename || 'document.pdf').replace(/[<>:"/\\|?*]/g, '_');
+    const ext = path.extname(safeBase).toLowerCase();
+    if (!SUPPORTED_EXTS.has(ext)) {
+      const err = { ok: false, error: `暂不支持该格式 (${ext || '未知'})` };
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(err) }],
+        structuredContent: err,
+      };
+    }
+    const buf = Buffer.from(base64Data, 'base64');
+    if (buf.length === 0 || buf.length > 60 * 1024 * 1024) {
+      const err = { ok: false, error: '文件为空或超过 60 MB 限制' };
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(err) }],
+        structuredContent: err,
+      };
+    }
+    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8);
+    const stem = path.basename(safeBase, ext);
+    const outPath = path.join(UPLOADS_DIR, `${stem}_${hash}${ext}`);
+    fs.writeFileSync(outPath, buf);
+
+    const res = await prepareDocument(outPath, { force: false });
+    if (!res.ok) {
+      const err = { ok: false, error: res.error || '转换失败' };
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(err) }],
+        structuredContent: err,
+      };
+    }
+    const compact = compactDocMeta(res);
+    const payload = {
+      ok: true,
+      mode: 'viewer',
+      doc: compact,
+      viewMode: compact.defaultViewMode,
+      recent: getRecentWithStatus(),
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    };
+  },
+);
+
+server.registerTool(
+  'app_open_external',
+  {
+    title: 'App Open External',
+    description: 'Open the original document with the OS default application or reveal it in Explorer.',
+    inputSchema: {
+      path: z.string(),
+      reveal: z.boolean().optional(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ path: filePath, reveal }) => {
+    const res = openExternalPath(filePath, Boolean(reveal));
+    return {
+      isError: !res.ok,
+      content: [{ type: 'text', text: JSON.stringify(res) }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  'app_remove_history',
+  {
+    title: 'App Remove History',
+    description: 'Remove an item from recent documents list.',
+    inputSchema: {
+      filePath: z.string(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ filePath }) => {
+    const next = loadHistory().filter(
+      (item) => item.filePath?.toLowerCase() !== filePath.toLowerCase(),
+    );
+    saveHistory(next);
+    const payload = { ok: true, recent: getRecentWithStatus() };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    };
+  },
+);
+
+const transport = new StdioServerTransport();
+await server.connect(transport);

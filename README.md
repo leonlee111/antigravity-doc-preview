@@ -1,0 +1,193 @@
+<div align="center">
+
+<img src="assets/logo.svg" width="96" height="96" alt="Antigravity Doc Preview Logo" />
+
+# Antigravity Doc Preview
+
+**在 Google Antigravity 2.0 右侧边栏直接高保真预览 Word / PPT / PDF / Excel 的开源 MCP App 插件**
+
+[![Platform](https://img.shields.io/badge/Antigravity-2.0%20MCP%20App-3b82f6?style=flat-square)](#)
+[![Formats](https://img.shields.io/badge/Formats-DOCX%20%7C%20PPTX%20%7C%20PDF%20%7C%20XLSX-10b981?style=flat-square)](#核心特性)
+[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A518-339933?style=flat-square&logo=node.js&logoColor=white)](#环境要求)
+[![Python](https://img.shields.io/badge/Python-%E2%89%A53.10-3776ab?style=flat-square&logo=python&logoColor=white)](#环境要求)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
+
+[简体中文](README.md) · [English](README.en.md)
+
+</div>
+
+---
+
+## 为什么做这个插件？
+
+当你让 **Google Antigravity 2.0** 帮你写一份 Word 报告、做一套 PPT 汇报、导出 PDF 文档或整理 Excel 表格时，通常不得不：
+> 切出 Antigravity → 翻文件夹找到文件 → 等 Office 打开 → 看完排版再切回来说哪里要改……
+
+**Antigravity Doc Preview** 基于官方 **MCP Apps (`@modelcontextprotocol/ext-apps`)** 协议构建，让 AI **一生成或修改完文档，就直接在右侧边栏（Aux Pane）弹出高保真预览**——真正实现「边聊、边改、边看排版」的沉浸式体验。
+
+---
+
+## 核心特性
+
+| 能力模块 | 亮点说明 |
+| :--- | :--- |
+| **高保真多格式渲染** | 支持 `.pdf`、`.docx` / `.doc` / `.rtf` / `.odt`、`.pptx` / `.ppt` / `.odp`、`.xlsx` / `.xls` / `.xlsm` / `.ods` |
+| **三级引擎自动回退** | Windows 优先调用 **Microsoft Office COM** → 自动回退 **WPS Office COM** → 自动回退 **LibreOffice (`soffice`)**，**100% 还原中文字体、公式、图表与复杂版式**；macOS / Linux 自动使用 LibreOffice |
+| **智能哈希缓存** | 按 `路径 + 大小 + mtime` 缓存转换结果与页面 WebP，原文件未修改时**毫秒级秒开** |
+| **双阅读视图模式** | **连续滚动模式**（Word / PDF 默认，IntersectionObserver 懒加载）+ **单页幻灯片模式**（PPT 默认，自适应居中 + 上下页预加载） |
+| **缩略图与目录大纲** | 自动提取 Word 标题书签、PPT 每页标题与 PDF 原生 TOC，一键跳转任意章节 |
+| **全文搜索 + 页面高亮** | `Ctrl+F` 跨全文档关键词检索，侧边列出命中摘录，并在页面对应位置叠加**精准黄色高亮框** |
+| **效率小工具** | 一键**复制本页文字**、**HD 超清渲染开关**、**热刷新**（AI 改完即刷）、**用本机软件打开**、**在资源管理器中定位** |
+| **拖拽 & 历史记录** | 从侧边栏 `+` 或全局菜单随时打开首页，支持粘贴路径、拖入本地文件或一键重开最近浏览文档 |
+| **AI 自动联动** | 内置 `rules/AGENTS.md`，AI 新建或改写 Office / PDF 文件后自动推送到右侧边栏 |
+| **原生主题融合** | 自动监听并跟随 Antigravity 浅色 / 深色主题变量切换 |
+
+---
+
+## 工作原理
+
+```mermaid
+flowchart LR
+  A["Antigravity 2.0 对话 / AI 生成文档"] -->|调用 preview_document| B["server.mjs<br/>Node.js MCP Server"]
+  B -->|转换与渲染| C["scripts/doc_engine.py<br/>Office COM / WPS / LibreOffice + PyMuPDF"]
+  C -->|PDF + WebP + TOC + 搜索坐标| B
+  B -->|ui://doc-preview/app.html| D["右侧边栏 / 全局预览器<br/>MCP App 单文件前端"]
+  D -.->|按需翻页 / 搜索 / 拖拽| B
+```
+
+- **单页按需拉取**：通过隐藏的 `app-only` 工具按页获取 WebP 渲染图，避开 MCP 单次工具返回 1 MiB 限制，几十上百页的文档也能流畅浏览。
+- **不干扰你正在编辑的文档**：Office COM 采用只读方式转换，且绝不误关你桌面上已打开的 Word / PowerPoint 窗口。
+
+---
+
+## 环境要求
+
+1. **Google Antigravity 2.0** 桌面端
+2. **Node.js** `>= 18`
+3. **Python** `>= 3.10`，安装依赖：
+   ```bash
+   pip install -r requirements.txt
+   ```
+   > 包含 `pymupdf`、`pillow`，以及 Windows 下的 `pywin32`。
+4. **文档转换引擎**（预览 Word / PPT / Excel 需要，满足任意其一即可；纯预览 PDF 无需额外软件）：
+   - **Windows**：Microsoft Office / WPS Office / LibreOffice（按此优先级自动探测）
+   - **macOS / Linux**：[LibreOffice](https://www.libreoffice.org/)（确保 `soffice` 在 `PATH` 中）
+
+---
+
+## 快速安装
+
+### Windows (PowerShell)
+
+```powershell
+git clone https://github.com/leonlee111/antigravity-doc-preview.git "$env:USERPROFILE\.gemini\config\plugins\doc-preview"
+cd "$env:USERPROFILE\.gemini\config\plugins\doc-preview"
+pip install -r requirements.txt
+npm install
+npm run build:ui
+```
+
+### macOS / Linux
+
+```bash
+git clone https://github.com/leonlee111/antigravity-doc-preview.git ~/.gemini/config/plugins/doc-preview
+cd ~/.gemini/config/plugins/doc-preview
+pip install -r requirements.txt
+npm install
+npm run build:ui
+```
+
+> Antigravity 2.0 会自动发现 `~/.gemini/config/plugins/doc-preview`，**无需手动修改 `config.json`**。安装完成后新开一轮对话（或在 Customizations 页面刷新插件）即可生效。
+
+---
+
+## 使用方法
+
+### 1. AI 生成文档后自动弹出预览（推荐）
+直接像平时一样让 Antigravity 干活即可，例如：
+- `帮我把这份实验数据整理成一份带目录的 Word 报告`
+- `根据这个架构图生成一份 8 页项目汇报 PPT`
+- `把这份 Markdown 导出成 PDF 给我看看排版`
+
+生成完毕后，AI 会自动调用 `preview_document`，**右侧边栏直接弹出文档预览**；让你修改后再次保存时，也会自动刷新。
+
+### 2. 对话里直接点名预览本地文件
+- `预览 F:\docs\proposal.docx`
+- `帮我看看 C:\Users\me\Desktop\slides.pptx 第 5 页`
+- `打开文档预览器`（打开首页和最近浏览记录）
+
+### 3. 从侧边栏随时手动打开
+点击 Antigravity 右侧边栏的 **`+`** 菜单或左侧全局导航栏中的 **「文档预览」**：
+- 直接粘贴本地文档路径打开
+- 直接把电脑里的 `.docx` / `.pptx` / `.pdf` / `.xlsx` 拖进窗口即可预览
+- 一键点开历史记录
+
+---
+
+## 快捷键速查
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `←` / `PageUp` | 上一页 |
+| `→` / `PageDown` / `Space`（幻灯片模式） | 下一页 |
+| `Ctrl + F` / `⌘ + F` | 打开全文关键词搜索并定位高亮 |
+| `+` / `-` | 放大 / 缩小页面 |
+| `0` | 重置缩放至 100% |
+
+---
+
+## 进阶环境变量（可选）
+
+可在 `mcp_config.json` 的 `env` 中覆盖默认配置：
+
+| 变量名 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `DOC_PREVIEW_PYTHON` | 指定运行 `doc_engine.py` 的 Python 可执行文件路径（如 Conda / venv） | `python` |
+| `DOC_PREVIEW_DATA_DIR` | 自定义转换缓存、上传文件与历史记录存放目录 | `${PLUGIN_DATA}` |
+| `DOC_PREVIEW_APP_HTML` | 开发调试时指定前端 HTML 路径，修改后重开面板即热更新 | `ui/dist-app.html` |
+
+---
+
+## 常见问题 (FAQ)
+
+<details>
+<summary><b>Q1: 为什么第一次打开 Word / PPT 需要几秒钟？</b></summary>
+首次打开 Office 文件时，后台需要冷启动一次 Microsoft Office / WPS / LibreOffice 将文档导出为高保真 PDF（通常 3–10 秒）。转换结果会按文件哈希缓存，后续再打开同一文件（未修改）只需几十毫秒；PDF 文件原生直开，始终毫秒级响应。
+</details>
+
+<details>
+<summary><b>Q2: 修改了源文件后，预览还是旧内容怎么办？</b></summary>
+引擎会根据文件大小与修改时间自动失效旧缓存。你也可以点击预览器右上角的 <b>↻ 热刷新</b> 按钮，或让 AI 传 <code>force_refresh: true</code> 强制重新转换。
+</details>
+
+<details>
+<summary><b>Q3: 提示找不到 fitz / win32com 怎么办？</b></summary>
+请确认默认 <code>python</code> 环境中已安装依赖（<code>pip install -r requirements.txt</code>）。如果你使用的是 Anaconda 或虚拟环境，在 <code>mcp_config.json</code> 中配置 <code>env.DOC_PREVIEW_PYTHON</code> 指向对应环境的 <code>python.exe</code> 即可。
+</details>
+
+---
+
+## 项目结构
+
+```text
+doc-preview/
+├── plugin.json           # Antigravity 插件元数据清单
+├── mcp_config.json       # MCP Server 启动配置
+├── server.mjs            # Node.js MCP Server & App-only 工具路由
+├── scripts/
+│   └── doc_engine.py     # Office COM / WPS / LibreOffice 转 PDF + PyMuPDF 渲染与搜索
+├── ui/
+│   ├── app.ts            # MCP App 前端交互式阅读器 (@modelcontextprotocol/ext-apps)
+│   └── dist-app.html     # esbuild 打包产物（构建后生成，已加入 .gitignore）
+├── build-ui.mjs          # 单文件 HTML 打包脚本
+├── rules/AGENTS.md       # AI 自动推送预览规则
+├── assets/logo.svg       # 插件图标
+├── requirements.txt      # Python 依赖清单
+└── LICENSE               # MIT License
+```
+
+---
+
+## License
+
+本项目采用 [MIT License](LICENSE) 开源，欢迎 Star、Issue 与 PR！

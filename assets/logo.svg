@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="page" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#eef2ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)"/>
+  <!-- Back slide card -->
+  <rect x="34" y="28" width="60" height="72" rx="8" fill="#ffffff" opacity="0.22" transform="rotate(6 64 64)"/>
+  <!-- Front document card -->
+  <path d="M36 28 h38 l18 18 v50 a8 8 0 0 1 -8 8 h-48 a8 8 0 0 1 -8 -8 v-60 a8 8 0 0 1 8 -8 z" fill="url(#page)"/>
+  <path d="M74 28 v12 a6 6 0 0 0 6 6 h12 z" fill="#c7d2fe"/>
+  <!-- Color format pills -->
+  <rect x="42" y="54" width="16" height="8" rx="4" fill="#2563eb"/>
+  <rect x="61" y="54" width="16" height="8" rx="4" fill="#ea580c"/>
+  <rect x="42" y="68" width="40" height="6" rx="3" fill="#94a3b8" opacity="0.65"/>
+  <rect x="42" y="79" width="30" height="6" rx="3" fill="#94a3b8" opacity="0.45"/>
+  <!-- Eye / Preview badge -->
+  <circle cx="88" cy="88" r="18" fill="#10b981" stroke="#ffffff" stroke-width="3"/>
+  <path d="M77 88 c3.2 -5.5 7.2 -8 11 -8 s7.8 2.5 11 8 c-3.2 5.5 -7.2 8 -11 8 s-7.8 -2.5 -11 -8 z" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linejoin="round"/>
+  <circle cx="88" cy="88" r="3.5" fill="#ffffff"/>
+</svg>

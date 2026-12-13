@@ -31,6 +31,7 @@
 
 | 能力模块 | 亮点说明 |
 | :--- | :--- |
+| **原生文件链接接管 (`type: file`)** | 接管 Antigravity 内置文件查看器！无论是**历史旧对话、新对话还是文件树**，直接点击任意 `.docx` / `.pptx` / `.pdf` / `.xlsx` 链接即自动用本预览器高保真打开，彻底告别 `Preview is not available for this file type` |
 | **高保真多格式渲染** | 支持 `.pdf`、`.docx` / `.doc` / `.rtf` / `.odt`、`.pptx` / `.ppt` / `.odp`、`.xlsx` / `.xls` / `.xlsm` / `.ods` |
 | **三级引擎自动回退** | Windows 优先调用 **Microsoft Office COM** → 自动回退 **WPS Office COM** → 自动回退 **LibreOffice (`soffice`)**，**100% 还原中文字体、公式、图表与复杂版式**；macOS / Linux 自动使用 LibreOffice |
 | **智能哈希缓存** | 按 `路径 + 大小 + mtime` 缓存转换结果与页面 WebP，原文件未修改时**毫秒级秒开** |
@@ -111,7 +112,10 @@ npm run build:ui
 
 生成完毕后，AI 会自动调用 `preview_document`，**右侧边栏直接弹出文档预览**；让你修改后再次保存时，也会自动刷新。
 
-### 2. 对话里直接点名预览本地文件
+### 2. 直接点击任意新/旧对话或文件树里的文档链接
+插件注册了 Antigravity 官方的 `file` entrypoint（文件查看器接管）：**无论是一周前的旧对话，还是右侧文件列表，直接点击 `.docx` / `.pptx` / `.pdf` / `.xlsx` 链接**，都会自动调用本预览器高保真渲染（注：Antigravity 宿主 `antigravity-file://` 单文件读取上限为 10 MiB；超过 10 MiB 的超大文档可在侧边栏「文档预览」中直接粘贴路径或让 AI 调用 `preview_document` 打开，无大小限制）。
+
+### 3. 对话里直接点名预览本地文件
 - `预览 F:\docs\proposal.docx`
 - `帮我看看 C:\Users\me\Desktop\slides.pptx 第 5 页`
 - `打开文档预览器`（打开首页和最近浏览记录）

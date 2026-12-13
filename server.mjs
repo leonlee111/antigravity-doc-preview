@@ -378,6 +378,68 @@ server.registerTool(
   },
 );
 
+// 2b. Custom File Viewer Entrypoint (intercepts clicking .docx/.pptx/.pdf/.xlsx in ANY old/new chat or file tree)
+server.registerTool(
+  'open_file_viewer',
+  {
+    title: '文档文件查看器',
+    description:
+      'Antigravity custom file viewer entrypoint that replaces the built-in viewer for Word, PowerPoint, PDF, and Excel files.',
+    inputSchema: {
+      file: z
+        .object({
+          name: z.string(),
+          resourceUri: z.string(),
+        })
+        .optional(),
+    },
+    _meta: {
+      ui: {
+        resourceUri: APP_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          {
+            type: 'file',
+            title: '文档预览',
+            extensions: [
+              '.docx',
+              '.doc',
+              '.rtf',
+              '.odt',
+              '.pptx',
+              '.ppt',
+              '.odp',
+              '.pdf',
+              '.xlsx',
+              '.xls',
+              '.xlsm',
+              '.ods',
+            ],
+          },
+        ],
+      },
+    },
+  },
+  async ({ file }) => {
+    const payload = {
+      mode: 'file_viewer',
+      file: file || null,
+    };
+    return {
+      content: [
+        {
+          type: 'text',
+          text: file
+            ? `正在通过文档预览器打开文件：${file.name}`
+            : '文档文件查看器已就绪',
+        },
+      ],
+      structuredContent: payload,
+    };
+  },
+);
+
 // 3. List Recent Documents (model-callable, no UI)
 server.registerTool(
   'list_recent_documents',
@@ -557,16 +619,19 @@ server.registerTool(
   'app_upload_document',
   {
     title: 'App Upload Document',
-    description: 'Save a dropped local file to plugin data and open it for preview.',
+    description: 'Save a dropped local file or antigravity-file:// blob to plugin data and open it for preview.',
     inputSchema: {
       filename: z.string(),
       base64Data: z.string(),
+      force: z.boolean().optional(),
+      fromFileViewer: z.boolean().optional(),
     },
     _meta: APP_ONLY,
   },
-  async ({ filename, base64Data }) => {
+  async ({ filename, base64Data, force, fromFileViewer }) => {
     ensureDirs();
-    const safeBase = path.basename(filename || 'document.pdf').replace(/[<>:"/\\|?*]/g, '_');
+    const displayName = path.basename(filename || 'document.pdf');
+    const safeBase = displayName.replace(/[<>:"/\\|?*]/g, '_');
     const ext = path.extname(safeBase).toLowerCase();
     if (!SUPPORTED_EXTS.has(ext)) {
       const err = { ok: false, error: `暂不支持该格式 (${ext || '未知'})` };
@@ -585,12 +650,16 @@ server.registerTool(
         structuredContent: err,
       };
     }
-    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8);
-    const stem = path.basename(safeBase, ext);
-    const outPath = path.join(UPLOADS_DIR, `${stem}_${hash}${ext}`);
-    fs.writeFileSync(outPath, buf);
+    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
+    const stem = path.basename(safeBase, ext).slice(0, 60);
+    const targetDir = fromFileViewer ? path.join(DATA_DIR, 'fileview') : UPLOADS_DIR;
+    fs.mkdirSync(targetDir, { recursive: true });
+    const outPath = path.join(targetDir, `${stem}_${hash}${ext}`);
+    if (!fs.existsSync(outPath) || fs.statSync(outPath).size !== buf.length) {
+      fs.writeFileSync(outPath, buf);
+    }
 
-    const res = await prepareDocument(outPath, { force: false });
+    const res = await prepareDocument(outPath, { force: Boolean(force) });
     if (!res.ok) {
       const err = { ok: false, error: res.error || '转换失败' };
       return {
@@ -600,6 +669,7 @@ server.registerTool(
       };
     }
     const compact = compactDocMeta(res);
+    compact.fileName = displayName;
     const payload = {
       ok: true,
       mode: 'viewer',

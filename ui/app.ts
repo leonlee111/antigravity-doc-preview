@@ -146,6 +146,8 @@ let currentDoc: DocMeta | null = null;
 let recentDocs: RecentItem[] = [];
 let lastErrorMsg = '';
 let lastRequestedPath = '';
+let activeOpaqueFile: { name: string; resourceUri: string } | null = null;
+let pendingOpaqueFile: { name: string; resourceUri: string } | null = null;
 
 let currentPage = 1;
 let viewMode: 'scroll' | 'slide' = 'scroll';
@@ -236,7 +238,66 @@ function cleanupObservers() {
 // ==========================================
 // Open / Refresh / Upload actions
 // ==========================================
+async function openOpaqueFile(file: { name: string; resourceUri: string }, force = false) {
+  if (!file?.resourceUri) return;
+  if (isBusyOpening) return;
+  isBusyOpening = true;
+  activeOpaqueFile = file;
+  pendingOpaqueFile = null;
+  if (screenMode === 'loading') {
+    root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在读取并转换文档...</div><div class="sub-path">${escapeHtml(file.name)}</div></div>`;
+  } else {
+    renderBusyOverlay(`正在读取并转换 ${file.name}...`);
+  }
+  try {
+    const readRes = await app.readServerResource({ uri: file.resourceUri });
+    const first = readRes?.contents?.[0] as { blob?: string; text?: string } | undefined;
+    let base64Data = first?.blob || '';
+    if (!base64Data && typeof first?.text === 'string') {
+      const bytes = new TextEncoder().encode(first.text);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      base64Data = btoa(bin);
+    }
+    if (!base64Data) {
+      throw new Error('宿主返回的文件内容为空');
+    }
+
+    const res = await app.callServerTool({
+      name: 'app_upload_document',
+      arguments: {
+        filename: file.name,
+        base64Data,
+        force,
+        fromFileViewer: true,
+      },
+    });
+    const sc = extractPayload(res);
+    if (sc?.ok && sc.doc) {
+      if (sc.recent) recentDocs = sc.recent;
+      enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, null);
+      if (force) showToast('已重新读取并刷新');
+    } else {
+      throw new Error(sc?.error || '转换预览失败');
+    }
+  } catch (err) {
+    const rawMsg = String(err);
+    const isTooBig = /10\s*MiB|size|limit|too large/i.test(rawMsg);
+    lastErrorMsg = isTooBig
+      ? `该文件超过了 Antigravity 文件查看器 10 MiB 的单文件读取上限。请点击左侧「文档预览」面板，粘贴该文件的本地路径打开（本地路径模式无 10 MiB 限制）。\n\n原始信息：${rawMsg}`
+      : `无法读取或转换该文件：${rawMsg}`;
+    lastRequestedPath = file.name;
+    renderError();
+  } finally {
+    isBusyOpening = false;
+    removeBusyOverlay();
+  }
+}
+
 async function openPath(filePath: string, force = false) {
+  activeOpaqueFile = null;
   const trimmed = filePath.trim();
   if (!trimmed) {
     showToast('请输入本地文件路径', true);
@@ -466,7 +527,11 @@ function renderError() {
     </div>
   `;
   document.getElementById('btn-retry')?.addEventListener('click', () => {
-    if (lastRequestedPath) openPath(lastRequestedPath, true);
+    if (activeOpaqueFile) {
+      openOpaqueFile(activeOpaqueFile, true);
+    } else if (lastRequestedPath) {
+      openPath(lastRequestedPath, true);
+    }
   });
   document.getElementById('btn-go-home')?.addEventListener('click', () => renderHome());
 }
@@ -1082,7 +1147,11 @@ function bindViewerEvents() {
   });
 
   document.getElementById('btn-refresh')?.addEventListener('click', () => {
-    openPath(doc.filePath, true);
+    if (activeOpaqueFile) {
+      openOpaqueFile(activeOpaqueFile, true);
+    } else {
+      openPath(doc.filePath, true);
+    }
   });
 
   document.getElementById('btn-open-ext')?.addEventListener('click', async () => {
@@ -1208,6 +1277,16 @@ window.addEventListener('drop', (e) => {
 // ==========================================
 app.ontoolinput = (params) => {
   const args = (params as any)?.arguments;
+  if (args?.file?.resourceUri) {
+    pendingOpaqueFile = {
+      name: String(args.file.name || 'document'),
+      resourceUri: String(args.file.resourceUri),
+    };
+    if (screenMode === 'loading') {
+      root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在读取并转换文档...</div><div class="sub-path">${escapeHtml(pendingOpaqueFile.name)}</div></div>`;
+    }
+    return;
+  }
   if (args?.path && screenMode === 'loading') {
     root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在准备预览文档...</div><div class="sub-path">${escapeHtml(String(args.path))}</div></div>`;
   }
@@ -1221,7 +1300,18 @@ app.ontoolresult = async (result) => {
     recentDocs = sc.recent;
   }
 
+  if (sc.mode === 'file_viewer') {
+    const f = sc.file || pendingOpaqueFile;
+    if (f?.resourceUri) {
+      await openOpaqueFile(f, false);
+    } else {
+      renderHome();
+    }
+    return;
+  }
+
   if (sc.mode === 'viewer' && sc.doc) {
+    activeOpaqueFile = null;
     enterViewer(sc.doc, sc.initialPage || 1, sc.viewMode || sc.doc.defaultViewMode, sc.initialPageImage || null);
     return;
   }
@@ -1252,9 +1342,13 @@ async function init() {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-  // Fallback if host does not deliver initial toolresult (e.g. reopened pane)
+  // Fallback if host does not deliver initial toolresult (e.g. reopened pane or file viewer)
   window.setTimeout(async () => {
     if (screenMode !== 'loading') return;
+    if (pendingOpaqueFile?.resourceUri) {
+      await openOpaqueFile(pendingOpaqueFile, false);
+      return;
+    }
     try {
       const res = await app.callServerTool({ name: 'app_get_state', arguments: {} });
       const sc = extractPayload(res);

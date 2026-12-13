@@ -26,6 +26,7 @@ Built on the open **MCP Apps (`@modelcontextprotocol/ext-apps`)** specification.
 
 ## Features
 
+- **Native File Link Interception (`type: "file"` entrypoint)**: Replaces Antigravity's built-in file viewer for `.docx`/`.doc`/`.pptx`/`.ppt`/`.pdf`/`.xlsx`/`.xls` — clicking any document link in **both new and old conversations** or the file tree renders immediately instead of showing *"Preview is not available for this file type"*.
 - **High-Fidelity Multi-Format Rendering**: Supports `.pdf`, `.docx`/`.doc`/`.rtf`/`.odt`, `.pptx`/`.ppt`/`.odp`, and `.xlsx`/`.xls`/`.xlsm`/`.ods`.
 - **Automatic Conversion Fallback Chain**:
   - **Windows**: Microsoft Office COM → WPS Office COM → LibreOffice (`soffice`), preserving native fonts, CJK typography, tables, charts, and equations.

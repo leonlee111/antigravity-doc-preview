@@ -135,7 +135,7 @@ async function runEngine(args, timeoutMs = 120000) {
   }
 }
 
-async function prepareDocument(rawPath, { force = false } = {}) {
+async function prepareDocument(rawPath, { force = false, displayName = null } = {}) {
   const cleaned = String(rawPath || '')
     .trim()
     .replace(/^["']|["']$/g, '')
@@ -155,6 +155,9 @@ async function prepareDocument(rawPath, { force = false } = {}) {
   resolved = path.resolve(resolved);
   const res = await runEngine(['prepare', resolved, CACHE_ROOT, force ? '1' : '0'], 150000);
   if (res && res.ok) {
+    if (displayName) {
+      res.fileName = displayName;
+    }
     docRegistry.set(res.docId, res);
     lastOpenedDocId = res.docId;
     recordHistory(res);
@@ -659,7 +662,7 @@ server.registerTool(
       fs.writeFileSync(outPath, buf);
     }
 
-    const res = await prepareDocument(outPath, { force: Boolean(force) });
+    const res = await prepareDocument(outPath, { force: Boolean(force), displayName });
     if (!res.ok) {
       const err = { ok: false, error: res.error || '转换失败' };
       return {
@@ -669,12 +672,26 @@ server.registerTool(
       };
     }
     const compact = compactDocMeta(res);
-    compact.fileName = displayName;
+    let initialPageImage = null;
+    if (compact.pageCount > 0) {
+      const cacheDir = path.join(CACHE_ROOT, compact.docId);
+      const rendered = await runEngine(['render', res.pdfPath, '1', 'normal', cacheDir], 60000);
+      if (rendered?.ok && rendered.dataUrl && rendered.bytes <= 420 * 1024) {
+        initialPageImage = {
+          page: 1,
+          quality: 'normal',
+          dataUrl: rendered.dataUrl,
+          width: rendered.width,
+          height: rendered.height,
+        };
+      }
+    }
     const payload = {
       ok: true,
       mode: 'viewer',
       doc: compact,
       viewMode: compact.defaultViewMode,
+      initialPageImage,
       recent: getRecentWithStatus(),
     };
     return {

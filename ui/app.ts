@@ -141,7 +141,8 @@ function runQueued<T>(fn: () => Promise<T>): Promise<T> {
 // ==========================================
 // Global UI State
 // ==========================================
-let screenMode: 'loading' | 'home' | 'viewer' | 'error' = 'loading';
+let screenMode: 'loading' | 'converting' | 'home' | 'viewer' | 'error' = 'loading';
+let receivedHostEvent = false;
 let currentDoc: DocMeta | null = null;
 let recentDocs: RecentItem[] = [];
 let lastErrorMsg = '';
@@ -242,10 +243,12 @@ async function openOpaqueFile(file: { name: string; resourceUri: string }, force
   if (!file?.resourceUri) return;
   if (isBusyOpening) return;
   isBusyOpening = true;
+  receivedHostEvent = true;
   activeOpaqueFile = file;
   pendingOpaqueFile = null;
-  if (screenMode === 'loading') {
-    root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在读取并转换文档...</div><div class="sub-path">${escapeHtml(file.name)}</div></div>`;
+  if (screenMode === 'loading' || screenMode === 'converting' || screenMode === 'error') {
+    screenMode = 'converting';
+    root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在高保真转换并渲染文档...</div><div class="sub-path">${escapeHtml(file.name)}</div><div class="sub-path" style="opacity:0.75">首次打开 Word / PPT 需调用本机 Office 转换（约 5–15 秒），之后命中缓存秒开</div></div>`;
   } else {
     renderBusyOverlay(`正在读取并转换 ${file.name}...`);
   }
@@ -277,7 +280,7 @@ async function openOpaqueFile(file: { name: string; resourceUri: string }, force
     const sc = extractPayload(res);
     if (sc?.ok && sc.doc) {
       if (sc.recent) recentDocs = sc.recent;
-      enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, null);
+      enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, sc.initialPageImage || null);
       if (force) showToast('已重新读取并刷新');
     } else {
       throw new Error(sc?.error || '转换预览失败');
@@ -1276,6 +1279,7 @@ window.addEventListener('drop', (e) => {
 // MCP App Lifecycle
 // ==========================================
 app.ontoolinput = (params) => {
+  receivedHostEvent = true;
   const args = (params as any)?.arguments;
   if (args?.file?.resourceUri) {
     pendingOpaqueFile = {
@@ -1283,16 +1287,19 @@ app.ontoolinput = (params) => {
       resourceUri: String(args.file.resourceUri),
     };
     if (screenMode === 'loading') {
-      root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在读取并转换文档...</div><div class="sub-path">${escapeHtml(pendingOpaqueFile.name)}</div></div>`;
+      screenMode = 'converting';
+      root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在高保真转换并渲染文档...</div><div class="sub-path">${escapeHtml(pendingOpaqueFile.name)}</div><div class="sub-path" style="opacity:0.75">首次打开 Word / PPT 需调用本机 Office 转换（约 5–15 秒），之后命中缓存秒开</div></div>`;
     }
     return;
   }
   if (args?.path && screenMode === 'loading') {
+    screenMode = 'converting';
     root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>正在准备预览文档...</div><div class="sub-path">${escapeHtml(String(args.path))}</div></div>`;
   }
 };
 
 app.ontoolresult = async (result) => {
+  receivedHostEvent = true;
   const sc = extractPayload(result);
   if (!sc) return;
 
@@ -1304,7 +1311,7 @@ app.ontoolresult = async (result) => {
     const f = sc.file || pendingOpaqueFile;
     if (f?.resourceUri) {
       await openOpaqueFile(f, false);
-    } else {
+    } else if (!isBusyOpening && !activeOpaqueFile) {
       renderHome();
     }
     return;
@@ -1327,7 +1334,9 @@ app.ontoolresult = async (result) => {
     if (sc.lastDoc && !currentDoc) {
       currentDoc = sc.lastDoc;
     }
-    renderHome();
+    if (!isBusyOpening && !activeOpaqueFile) {
+      renderHome();
+    }
   }
 };
 
@@ -1342,15 +1351,16 @@ async function init() {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-  // Fallback if host does not deliver initial toolresult (e.g. reopened pane or file viewer)
+  // Fallback only if host truly never sent toolinput/toolresult (e.g. reopened manual pane)
   window.setTimeout(async () => {
-    if (screenMode !== 'loading') return;
+    if (receivedHostEvent || isBusyOpening || activeOpaqueFile || screenMode !== 'loading') return;
     if (pendingOpaqueFile?.resourceUri) {
       await openOpaqueFile(pendingOpaqueFile, false);
       return;
     }
     try {
       const res = await app.callServerTool({ name: 'app_get_state', arguments: {} });
+      if (receivedHostEvent || isBusyOpening || activeOpaqueFile || screenMode !== 'loading') return;
       const sc = extractPayload(res);
       if (Array.isArray(sc?.recent)) recentDocs = sc.recent;
       if (sc?.lastDoc) {
@@ -1359,9 +1369,11 @@ async function init() {
         renderHome();
       }
     } catch {
-      renderHome();
+      if (!receivedHostEvent && !isBusyOpening && !activeOpaqueFile) {
+        renderHome();
+      }
     }
-  }, 550);
+  }, 800);
 }
 
 init().catch((err) => {

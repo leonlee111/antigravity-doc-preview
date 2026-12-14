@@ -113,7 +113,8 @@ npm run build:ui
 生成完毕后，AI 会自动调用 `preview_document`，**右侧边栏直接弹出文档预览**；让你修改后再次保存时，也会自动刷新。
 
 ### 2. 直接点击任意新/旧对话或文件树里的文档链接
-插件注册了 Antigravity 官方的 `file` entrypoint（文件查看器接管）：**无论是一周前的旧对话，还是右侧文件列表，直接点击 `.docx` / `.pptx` / `.pdf` / `.xlsx` 链接**，都会自动调用本预览器高保真渲染（注：Antigravity 宿主 `antigravity-file://` 单文件读取上限为 10 MiB；超过 10 MiB 的超大文档可在侧边栏「文档预览」中直接粘贴路径或让 AI 调用 `preview_document` 打开，无大小限制）。
+插件注册了 Antigravity 官方的 `file` entrypoint（文件查看器接管）：**无论是一周前的旧对话，还是右侧文件列表，直接点击 `.docx` / `.pptx` / `.pdf` / `.xlsx` 链接**，都会自动调用本预览器秒开渲染。
+- **突破 10 MiB 宿主限制（`v2.1.0`）**：Antigravity 宿主本身的 `antigravity-file://` 通道限制单文件 ≤ 10 MiB；遇到超过 10 MiB 的高清 PPT / PDF 时，插件会**自动按文件名在本地目录极速定位原文件**并无缝切换为本地 512 KB 分片直读 / PyMuPDF 逐页渲染（最高支持 100 MB 极速直读 / 300 MB 分片导入），基本感觉不到 10 MiB 限制。
 
 ### 3. 对话里直接点名预览本地文件
 - `预览 F:\docs\proposal.docx`

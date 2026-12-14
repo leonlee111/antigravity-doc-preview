@@ -397,6 +397,153 @@ async function openInstantFromInfo(info: InstantFileInfo, initialPptView?: 'scro
   }
 }
 
+async function uploadBufferChunked(filename: string, buf: ArrayBuffer, force = false): Promise<any> {
+  const initRes = await app.callServerTool({
+    name: 'app_upload_chunk_init',
+    arguments: { filename },
+  });
+  const initSc = extractPayload(initRes);
+  if (!initSc?.ok || !initSc.sessionId) {
+    throw new Error(initSc?.error || '初始化分片上传失败');
+  }
+  const sessionId = String(initSc.sessionId);
+  const bytes = new Uint8Array(buf);
+  const step = 480 * 1024;
+  for (let off = 0; off < bytes.length; off += step) {
+    const slice = bytes.subarray(off, Math.min(bytes.length, off + step));
+    let bin = '';
+    for (let i = 0; i < slice.length; i += 0x8000) {
+      bin += String.fromCharCode(...slice.subarray(i, i + 0x8000));
+    }
+    const partRes = await app.callServerTool({
+      name: 'app_upload_chunk_part',
+      arguments: { sessionId, base64Data: btoa(bin) },
+    });
+    const partSc = extractPayload(partRes);
+    if (!partSc?.ok) {
+      throw new Error('上传分片失败');
+    }
+  }
+  const finRes = await app.callServerTool({
+    name: 'app_upload_chunk_finish',
+    arguments: { sessionId, force },
+  });
+  return extractPayload(finRes);
+}
+
+interface LocalMatch {
+  filePath: string;
+  fileName: string;
+  ext: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+function renderLargeFilePicker(fileName: string, matches: LocalMatch[], rawErr: string, forceOffice: boolean) {
+  cleanupObservers();
+  cleanupInstantControllers();
+  screenMode = 'error';
+
+  const listHtml =
+    matches.length > 0
+      ? `
+        <div class="section-head">在本地找到 ${matches.length} 个同名文件，点击直接打开（无 10 MiB 限制）：</div>
+        <div class="recent-list">
+          ${matches
+            .map(
+              (m) => `
+            <div class="recent-item" data-pick-local="${escapeHtml(m.filePath)}">
+              <span class="type-pill t-${escapeHtml(detectTypeFromExt(m.ext))}">${typeLabel(detectTypeFromExt(m.ext))}</span>
+              <div class="recent-info">
+                <div class="recent-name" title="${escapeHtml(m.filePath)}">${escapeHtml(m.fileName)}</div>
+                <div class="recent-sub">${escapeHtml(m.filePath)}</div>
+              </div>
+              <div class="recent-meta">
+                <span>${formatBytes(m.sizeBytes)}</span>
+                <span>${formatTime(new Date(m.mtimeMs).toISOString())}</span>
+              </div>
+            </div>
+          `,
+            )
+            .join('')}
+        </div>
+      `
+      : `<div class="empty-hint">未在常见目录自动扫到 <code>${escapeHtml(fileName)}</code>。你可以直接把它拖进本窗口、粘贴路径，或添加一次该文件所在的常用根目录（以后同盘大文件自动秒开）。</div>`;
+
+  root.innerHTML = `
+    <div class="home-shell">
+      <div class="large-box">
+        <div class="large-title">📦 大文件本地直读模式（突破 Antigravity 10 MiB 通道限制）</div>
+        <div class="large-sub">Antigravity 宿主文件链接通道单文件上限为 10 MiB；本插件已自动切到本地直读通道，支持最高 300 MB 大文件流畅预览。</div>
+        ${listHtml}
+        <form class="open-form" id="large-open-form" style="margin-top:8px">
+          <input type="text" id="large-path-input" placeholder="直接粘贴 ${escapeHtml(fileName)} 的完整路径..." autocomplete="off" />
+          <button type="submit" class="btn btn-primary">打开</button>
+        </form>
+        <div class="err-actions" style="margin-top:6px;flex-wrap:wrap">
+          <label class="btn" style="cursor:pointer">
+            选择该本地文件（无 10 MiB 限制）
+            <input type="file" id="large-file-picker" accept=".pdf,.doc,.docx,.rtf,.odt,.ppt,.pptx,.odp,.xls,.xlsx,.xlsm,.ods" style="display:none" />
+          </label>
+          <button class="btn" id="btn-add-root">添加常用搜索目录</button>
+          <button class="btn" id="btn-go-home">返回首页</button>
+        </div>
+        <details style="margin-top:6px;font-size:11px;color:var(--color-text-tertiary,#888)">
+          <summary style="cursor:pointer">技术详情</summary>
+          <div style="margin-top:4px;word-break:break-all">${escapeHtml(rawErr)}</div>
+        </details>
+      </div>
+    </div>
+  `;
+
+  root.querySelectorAll<HTMLElement>('[data-pick-local]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const fp = el.getAttribute('data-pick-local');
+      if (fp) openPathSmart(fp, forceOffice);
+    });
+  });
+
+  document.getElementById('large-open-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const inp = document.getElementById('large-path-input') as HTMLInputElement | null;
+    if (inp?.value) openPathSmart(inp.value, forceOffice);
+  });
+
+  const picker = document.getElementById('large-file-picker') as HTMLInputElement | null;
+  picker?.addEventListener('change', () => {
+    const f = picker.files?.[0];
+    if (f) handleDroppedFile(f);
+  });
+
+  document.getElementById('btn-add-root')?.addEventListener('click', async () => {
+    const dir = window.prompt('输入一个常用文档根目录（如 F:\\ 或 D:\\Docs），以后点击 >10MB 文件会自动在该目录下定位秒开：');
+    if (!dir || !dir.trim()) return;
+    const res = await app.callServerTool({
+      name: 'app_manage_search_roots',
+      arguments: { action: 'add', dir: dir.trim() },
+    });
+    const sc = extractPayload(res);
+    if (sc?.ok) {
+      showToast('已记住目录，正在重新定位文件...');
+      const findRes = await app.callServerTool({
+        name: 'app_find_local_file',
+        arguments: { fileName },
+      });
+      const fsc = extractPayload(findRes);
+      const nextMatches: LocalMatch[] = Array.isArray(fsc?.matches) ? fsc.matches : [];
+      if (nextMatches.length === 1) {
+        await openPathSmart(nextMatches[0].filePath, forceOffice);
+      } else {
+        renderLargeFilePicker(fileName, nextMatches, rawErr, forceOffice);
+      }
+    } else {
+      showToast(sc?.error || '添加目录失败', true);
+    }
+  });
+
+  document.getElementById('btn-go-home')?.addEventListener('click', () => renderHome());
+}
+
 async function openOpaqueFile(file: { name: string; resourceUri: string }, forceOffice = false) {
   if (!file?.resourceUri) return;
   if (isBusyOpening) return;
@@ -478,12 +625,36 @@ async function openOpaqueFile(file: { name: string; resourceUri: string }, force
     }
   } catch (err) {
     const rawMsg = String(err);
-    const isTooBig = /10\s*MiB|size|limit|too large/i.test(rawMsg);
-    lastErrorMsg = isTooBig
-      ? `该文件超过了 Antigravity 文件查看器 10 MiB 的单文件读取上限。请点击左侧「文档预览」面板，粘贴该文件的本地路径打开（本地路径模式无 10 MiB 限制）。\n\n原始信息：${rawMsg}`
-      : `无法读取或转换该文件：${rawMsg}`;
-    lastRequestedPath = file.name;
-    renderError();
+    // Antigravity host caps antigravity-file:// resources/read at 10 MiB.
+    // Automatically locate the same file locally via MCP server and stream via chunks / PyMuPDF!
+    try {
+      if (screenMode === 'converting' || screenMode === 'loading') {
+        root.innerHTML = `<div class="center-loading"><div class="spinner"></div><div>📦 文件超过 10 MiB，正在自动定位本地文件直读...</div><div class="sub-path">${escapeHtml(file.name)}</div></div>`;
+      } else {
+        renderBusyOverlay(`📦 文件超过 10 MiB，正在自动定位本地文件 ${file.name}...`);
+      }
+      const findRes = await app.callServerTool({
+        name: 'app_find_local_file',
+        arguments: { fileName: file.name },
+      });
+      const fsc = extractPayload(findRes);
+      const matches: LocalMatch[] = Array.isArray(fsc?.matches) ? fsc.matches : [];
+      if (matches.length === 1) {
+        isBusyOpening = false;
+        removeBusyOverlay();
+        await openPathSmart(matches[0].filePath, forceOffice);
+        showToast('⚡ 已自动切换本地直读（不受 10 MiB 限制）');
+        return;
+      }
+      isBusyOpening = false;
+      removeBusyOverlay();
+      renderLargeFilePicker(file.name, matches, rawMsg, forceOffice);
+      return;
+    } catch {
+      lastErrorMsg = `无法读取或转换该文件：${rawMsg}`;
+      lastRequestedPath = file.name;
+      renderError();
+    }
   } finally {
     isBusyOpening = false;
     removeBusyOverlay();
@@ -590,12 +761,17 @@ async function handleDroppedFile(file: File) {
   renderBusyOverlay(`正在导入并转换 ${file.name}...`);
   try {
     const arrayBuf = await file.arrayBuffer();
-    const base64Data = arrayBufferToBase64(arrayBuf);
-    const res = await app.callServerTool({
-      name: 'app_upload_document',
-      arguments: { filename: file.name, base64Data },
-    });
-    const sc = extractPayload(res);
+    let sc: any;
+    if (arrayBuf.byteLength > 480 * 1024) {
+      sc = await uploadBufferChunked(file.name, arrayBuf, false);
+    } else {
+      const base64Data = arrayBufferToBase64(arrayBuf);
+      const res = await app.callServerTool({
+        name: 'app_upload_document',
+        arguments: { filename: file.name, base64Data },
+      });
+      sc = extractPayload(res);
+    }
     if (sc?.ok && sc.doc) {
       if (sc.recent) recentDocs = sc.recent;
       enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, sc.initialPageImage || null);
@@ -622,16 +798,21 @@ async function switchInstantToOffice() {
   isBusyOpening = true;
   renderBusyOverlay(`🎨 正在调用本机 Office 高保真转换 ${src.fileName}...\n（首次约需 5–30 秒，之后缓存秒开）`);
   try {
-    const base64Data = src.base64Data || arrayBufferToBase64(src.arrayBuffer);
-    const res = await app.callServerTool({
-      name: 'app_upload_document',
-      arguments: {
-        filename: src.fileName,
-        base64Data,
-        fromFileViewer: Boolean(src.opaqueFile),
-      },
-    });
-    const sc = extractPayload(res);
+    let sc: any;
+    if (src.arrayBuffer.byteLength > 480 * 1024) {
+      sc = await uploadBufferChunked(src.fileName, src.arrayBuffer, false);
+    } else {
+      const base64Data = src.base64Data || arrayBufferToBase64(src.arrayBuffer);
+      const res = await app.callServerTool({
+        name: 'app_upload_document',
+        arguments: {
+          filename: src.fileName,
+          base64Data,
+          fromFileViewer: Boolean(src.opaqueFile),
+        },
+      });
+      sc = extractPayload(res);
+    }
     if (sc?.ok && sc.doc) {
       if (sc.recent) recentDocs = sc.recent;
       enterViewer(sc.doc, 1, sc.viewMode || sc.doc.defaultViewMode, sc.initialPageImage || null);

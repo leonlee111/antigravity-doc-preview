@@ -28,7 +28,7 @@ Built on the open **MCP Apps (`@modelcontextprotocol/ext-apps`)** specification.
 
 - **⚡ v2.0 Sub-Second Instant Preview (Default)**: Renders `.pptx` (`pptx-preview`), `.docx` (`docx-preview`), and `.xlsx` (`SheetJS`) directly in-browser in **< 200 ms** with zero Office startup delay and selectable text.
 - **🎨 One-Click Office Fidelity Mode**: Need pixel-perfect verification for complex SmartArt, equations, or custom fonts? Click **Office 原版** in the toolbar anytime to switch to Microsoft Office COM → WPS COM → LibreOffice PDF rendering with hash caching.
-- **Native File Link Interception (`type: "file"` entrypoint)**: Replaces Antigravity's built-in file viewer for `.docx`/`.doc`/`.pptx`/`.ppt`/`.pdf`/`.xlsx`/`.xls` — clicking any document link in **both new and old conversations** or the file tree opens instantly.
+- **Native File Link Interception (`type: "file"` entrypoint) + Automatic >10 MiB Relay (`v2.1.0`)**: Replaces Antigravity's built-in file viewer for `.docx`/`.doc`/`.pptx`/`.ppt`/`.pdf`/`.xlsx`/`.xls` in both new and old conversations. When a clicked file exceeds Antigravity's 10 MiB `antigravity-file://` limit, the plugin automatically locates the local file and seamlessly relays it via 512 KB chunked streaming or PyMuPDF page-on-demand rendering (up to 100 MB instant / 300 MB chunked).
 - **Smart Hash Caching**: Caches converted PDFs and rendered WebP pages by file path, size, and mtime for instant re-opening.
 - **Dual View Modes**:
   - **Continuous Scroll** (default for Word / PDF) with IntersectionObserver lazy loading.

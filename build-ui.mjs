@@ -947,6 +947,27 @@ mark.dom-hl {
   padding: 0 1px;
   border-radius: 2px;
 }
+
+.large-box {
+  margin-top: 12px;
+  padding: 18px;
+  border-radius: 12px;
+  border: 1px solid rgba(37, 99, 235, 0.3);
+  background: rgba(37, 99, 235, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.large-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #2563eb;
+}
+.large-sub {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-secondary, #666);
+}
 `;
 
 const result = await esbuild.build({

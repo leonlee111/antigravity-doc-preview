@@ -33,6 +33,185 @@ const DATA_DIR = parseDataDir();
 const CACHE_ROOT = path.join(DATA_DIR, 'cache');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const HISTORY_PATH = path.join(DATA_DIR, 'history.json');
+const SETTINGS_PATH = path.join(DATA_DIR, 'settings.json');
+const uploadSessions = new Map();
+
+const SKIP_DIR_NAMES = new Set([
+  'node_modules',
+  '.git',
+  '.svn',
+  '.hg',
+  '$recycle.bin',
+  'system volume information',
+  'windows',
+  'program files',
+  'program files (x86)',
+  'programdata',
+  'appdata',
+  'perflogs',
+  'recovery',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'anaconda3',
+  'miniconda3',
+  '.cache',
+  'dist',
+  'build',
+  'target',
+]);
+
+function loadSettings() {
+  try {
+    if (fs.existsSync(SETTINGS_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          searchRoots: Array.isArray(parsed.searchRoots) ? parsed.searchRoots : [],
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { searchRoots: [] };
+}
+
+function saveSettings(settings) {
+  ensureDirs();
+  const tmp = `${SETTINGS_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), 'utf8');
+  fs.renameSync(tmp, SETTINGS_PATH);
+}
+
+function getDefaultDriveRoots() {
+  if (process.platform !== 'win32') return [];
+  const drives = [];
+  for (const letter of ['D', 'E', 'F', 'G', 'H']) {
+    const root = `${letter}:\\`;
+    try {
+      if (fs.existsSync(root)) drives.push(root);
+    } catch {
+      // ignore
+    }
+  }
+  return drives;
+}
+
+function findLocalFilesByName(targetName, { timeBudgetMs = 1800, maxMatches = 12 } = {}) {
+  const cleanName = path.basename(String(targetName || '').trim());
+  if (!cleanName) return [];
+  const targetLow = cleanName.toLowerCase();
+  const dataDirLow = path.resolve(DATA_DIR).toLowerCase();
+  const deadline = Date.now() + timeBudgetMs;
+
+  const seenDirs = new Set();
+  const seenFiles = new Set();
+  const matches = [];
+  let firstHitDeadline = null;
+
+  const queue = [];
+  const enqueue = (dirPath, maxDepth) => {
+    if (!dirPath) return;
+    let resolved;
+    try {
+      resolved = path.resolve(dirPath);
+    } catch {
+      return;
+    }
+    const low = resolved.toLowerCase();
+    if (seenDirs.has(low)) return;
+    if (low === dataDirLow || low.startsWith(dataDirLow + path.sep)) return;
+    try {
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) return;
+    } catch {
+      return;
+    }
+    seenDirs.add(low);
+    queue.push({ dir: resolved, depth: 0, maxDepth });
+  };
+
+  // Priority 1: User-configured search roots
+  const settings = loadSettings();
+  for (const r of settings.searchRoots) enqueue(r, 5);
+
+  // Priority 2: Parent & grandparent folders of recently opened documents
+  for (const h of loadHistory()) {
+    if (!h?.filePath) continue;
+    const parent = path.dirname(h.filePath);
+    enqueue(parent, 2);
+    enqueue(path.dirname(parent), 3);
+  }
+
+  // Priority 3: Current working directory and its parent
+  enqueue(process.cwd(), 4);
+  enqueue(path.dirname(process.cwd()), 3);
+
+  // Priority 4: Common user folders
+  const home = process.env.USERPROFILE || process.env.HOME || '';
+  if (home) {
+    for (const sub of ['Desktop', 'Documents', 'Downloads']) {
+      enqueue(path.join(home, sub), 4);
+    }
+  }
+
+  // Priority 5: Non-system drives on Windows (shallow BFS up to depth 4)
+  for (const drv of getDefaultDriveRoots()) {
+    enqueue(drv, 4);
+  }
+
+  let head = 0;
+  while (head < queue.length && Date.now() < deadline && matches.length < maxMatches) {
+    if (firstHitDeadline && Date.now() >= firstHitDeadline) break;
+    const { dir, depth, maxDepth } = queue[head++];
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const ent of entries) {
+      if (Date.now() >= deadline) break;
+      if (firstHitDeadline && Date.now() >= firstHitDeadline) break;
+      const nameLow = ent.name.toLowerCase();
+      const fullPath = path.join(dir, ent.name);
+
+      if (ent.isFile()) {
+        if (nameLow === targetLow) {
+          const fpLow = fullPath.toLowerCase();
+          if (!seenFiles.has(fpLow)) {
+            seenFiles.add(fpLow);
+            try {
+              const st = fs.statSync(fullPath);
+              matches.push({
+                filePath: fullPath,
+                fileName: ent.name,
+                ext: path.extname(ent.name).toLowerCase(),
+                sizeBytes: st.size,
+                mtimeMs: Math.round(st.mtimeMs),
+              });
+              if (!firstHitDeadline) {
+                firstHitDeadline = Date.now() + 250;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } else if (ent.isDirectory() && depth < maxDepth) {
+        if (SKIP_DIR_NAMES.has(nameLow) || ent.name.startsWith('.')) continue;
+        const low = fullPath.toLowerCase();
+        if (seenDirs.has(low) || low === dataDirLow || low.startsWith(dataDirLow + path.sep)) continue;
+        seenDirs.add(low);
+        queue.push({ dir: fullPath, depth: depth + 1, maxDepth });
+      }
+    }
+  }
+
+  matches.sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
+  return matches;
+}
 
 const SUPPORTED_EXTS = new Set([
   '.pdf',
@@ -90,7 +269,7 @@ function inspectInstantFile(rawPath) {
     return { ok: false, error: `暂不支持该格式 (${ext})` };
   }
   const fileType = detectFileTypeByExt(ext);
-  const canInstant = INSTANT_EXTS.has(ext) && stat.size <= 45 * 1024 * 1024;
+  const canInstant = INSTANT_EXTS.has(ext) && stat.size <= 100 * 1024 * 1024;
   const info = {
     ok: true,
     fileName: path.basename(resolved),
@@ -881,6 +1060,181 @@ server.registerTool(
       content: [{ type: 'text', text: JSON.stringify(res) }],
       structuredContent: res,
     };
+  },
+);
+
+server.registerTool(
+  'app_find_local_file',
+  {
+    title: 'App Find Local File',
+    description: 'Locate a local file by filename across recent folders, user folders, and data drives when antigravity-file:// exceeds 10 MiB.',
+    inputSchema: {
+      fileName: z.string(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ fileName }) => {
+    const t0 = Date.now();
+    const matches = findLocalFilesByName(fileName);
+    const payload = {
+      ok: true,
+      fileName,
+      matches,
+      elapsedMs: Date.now() - t0,
+      searchRoots: loadSettings().searchRoots,
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    };
+  },
+);
+
+server.registerTool(
+  'app_manage_search_roots',
+  {
+    title: 'App Manage Search Roots',
+    description: 'Get, add, or remove custom local directories used to locate >10 MiB files automatically.',
+    inputSchema: {
+      action: z.enum(['get', 'add', 'remove']),
+      dir: z.string().optional(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ action, dir }) => {
+    const settings = loadSettings();
+    if (action === 'add' && dir) {
+      const resolved = resolveUserPath(dir);
+      if (!resolved || !fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        const err = { ok: false, error: `目录不存在: ${dir}`, searchRoots: settings.searchRoots };
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify(err) }],
+          structuredContent: err,
+        };
+      }
+      if (!settings.searchRoots.some((r) => r.toLowerCase() === resolved.toLowerCase())) {
+        settings.searchRoots.unshift(resolved);
+        saveSettings(settings);
+      }
+    } else if (action === 'remove' && dir) {
+      settings.searchRoots = settings.searchRoots.filter(
+        (r) => r.toLowerCase() !== dir.toLowerCase(),
+      );
+      saveSettings(settings);
+    }
+    const payload = { ok: true, searchRoots: settings.searchRoots };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    };
+  },
+);
+
+server.registerTool(
+  'app_upload_chunk_init',
+  {
+    title: 'App Upload Chunk Init',
+    description: 'Start a chunked upload session for large (>10 MiB) dropped/selected files.',
+    inputSchema: {
+      filename: z.string(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ filename }) => {
+    ensureDirs();
+    const displayName = path.basename(filename || 'document.pdf');
+    const safeBase = displayName.replace(/[<>:"/\\|?*]/g, '_');
+    const ext = path.extname(safeBase).toLowerCase();
+    if (!SUPPORTED_EXTS.has(ext)) {
+      const err = { ok: false, error: `暂不支持该格式 (${ext || '未知'})` };
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(err) }], structuredContent: err };
+    }
+    const sessionId = crypto.randomBytes(8).toString('hex');
+    const stem = path.basename(safeBase, ext).slice(0, 60);
+    const tmpPath = path.join(UPLOADS_DIR, `${stem}_${sessionId}${ext}`);
+    fs.writeFileSync(tmpPath, Buffer.alloc(0));
+    uploadSessions.set(sessionId, { displayName, tmpPath, ext, bytes: 0 });
+    const payload = { ok: true, sessionId };
+    return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+  },
+);
+
+server.registerTool(
+  'app_upload_chunk_part',
+  {
+    title: 'App Upload Chunk Part',
+    description: 'Append a base64 chunk to an open upload session.',
+    inputSchema: {
+      sessionId: z.string(),
+      base64Data: z.string(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ sessionId, base64Data }) => {
+    const sess = uploadSessions.get(sessionId);
+    if (!sess) {
+      return { isError: true, content: [{ type: 'text', text: '上传会话不存在' }] };
+    }
+    const buf = Buffer.from(base64Data, 'base64');
+    sess.bytes += buf.length;
+    if (sess.bytes > 300 * 1024 * 1024) {
+      uploadSessions.delete(sessionId);
+      try { fs.unlinkSync(sess.tmpPath); } catch {}
+      return { isError: true, content: [{ type: 'text', text: '文件超过 300 MB 上限' }] };
+    }
+    fs.appendFileSync(sess.tmpPath, buf);
+    const payload = { ok: true, bytes: sess.bytes };
+    return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+  },
+);
+
+server.registerTool(
+  'app_upload_chunk_finish',
+  {
+    title: 'App Upload Chunk Finish',
+    description: 'Finalize a chunked upload and prepare it for PDF/Office preview.',
+    inputSchema: {
+      sessionId: z.string(),
+      force: z.boolean().optional(),
+    },
+    _meta: APP_ONLY,
+  },
+  async ({ sessionId, force }) => {
+    const sess = uploadSessions.get(sessionId);
+    if (!sess) {
+      return { isError: true, content: [{ type: 'text', text: '上传会话不存在' }] };
+    }
+    uploadSessions.delete(sessionId);
+    const res = await prepareDocument(sess.tmpPath, { force: Boolean(force), displayName: sess.displayName });
+    if (!res.ok) {
+      const err = { ok: false, error: res.error || '转换失败' };
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(err) }], structuredContent: err };
+    }
+    const compact = compactDocMeta(res);
+    let initialPageImage = null;
+    if (compact.pageCount > 0) {
+      const cacheDir = path.join(CACHE_ROOT, compact.docId);
+      const rendered = await runEngine(['render', res.pdfPath, '1', 'normal', cacheDir], 60000);
+      if (rendered?.ok && rendered.dataUrl && rendered.bytes <= 420 * 1024) {
+        initialPageImage = {
+          page: 1,
+          quality: 'normal',
+          dataUrl: rendered.dataUrl,
+          width: rendered.width,
+          height: rendered.height,
+        };
+      }
+    }
+    const payload = {
+      ok: true,
+      mode: 'viewer',
+      doc: compact,
+      viewMode: compact.defaultViewMode,
+      initialPageImage,
+      recent: getRecentWithStatus(),
+    };
+    return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
   },
 );
 
